@@ -31,6 +31,13 @@ Placeholder milestones (TBD):
 - **Week 3**: Model router and human approval.
 - **Week 4**: One-command launch.
 
+## Why the name
+
+- **Quark**: the Quarkus identity, and the smallest unit of matter. The project is about minimal footprint: one native binary, small idle RAM, no cloud.
+- **Keep**: the inner stronghold of a castle, the most fortified room. The gateway is exactly that: a hardened hold between local agents and local models where every tool call is checked against policy before it passes.
+- Together: a small, hardened stronghold for local AI, built on Quarkus.
+- The name was chosen after a collision check on 2026-12-08: ironmcp, quarkgate, loomgate, mcpwarden, and leashgate were all taken on GitHub or PyPI. quarkkeep had zero matches.
+
 ## License
 
 TBD.
