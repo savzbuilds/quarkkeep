@@ -1,0 +1,15 @@
+# Java and Maven
+setup-quarkus/target/
+*.class
+
+# Python and uv
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# SQLite audit logs and benchmark outputs
+*.db
+*.db-wal
+*.db-shm
+bench/results/

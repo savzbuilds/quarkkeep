@@ -1,0 +1,166 @@
+openapi: 3.1.0
+info:
+  title: QuarkKeep OpenAI-Compatible Gateway Contract
+  version: "1.0.0"
+  description: >
+    Shared HTTP surface implemented by both setup-quarkus (Jakarta REST with
+    SmallRye OpenAPI) and setup-python (FastAPI with Pydantic v2).
+paths:
+  /health:
+    get:
+      summary: Readiness and liveness probe
+      operationId: getHealth
+      responses:
+        "200":
+          description: Gateway is ready to accept traffic.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, stack, policy_sha256]
+                properties:
+                  status:
+                    type: string
+                    enum: [ok]
+                  stack:
+                    type: string
+                  policy_sha256:
+                    type: string
+
+  /v1/models:
+    get:
+      summary: List configured local models routed by the gateway
+      operationId: listModels
+      responses:
+        "200":
+          description: OpenAI-compatible model list.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [object, data]
+                properties:
+                  object:
+                    type: string
+                    const: list
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, object]
+                      properties:
+                        id:
+                          type: string
+                        object:
+                          type: string
+                          const: model
+
+  /v1/chat/completions:
+    post:
+      summary: Policy-gated OpenAI-compatible chat completion with tool loop
+      operationId: createChatCompletion
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChatCompletionRequest"
+      responses:
+        "200":
+          description: Completed response after guardrails and policy-checked tool execution.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChatCompletionResponse"
+        "403":
+          description: Request blocked by input guardrail or policy gate.
+        "422":
+          description: Invalid request payload.
+
+  /mcp:
+    post:
+      summary: MCP Streamable HTTP JSON-RPC endpoint
+      operationId: invokeMcp
+      description: >
+        Standard Model Context Protocol Streamable HTTP transport served by
+        quarkus-mcp-server-http in setup-quarkus and mcp.server.MCPServer in
+        setup-python.
+      responses:
+        "200":
+          description: JSON-RPC 2.0 response or event stream.
+
+components:
+  schemas:
+    ChatMessage:
+      type: object
+      required: [role, content]
+      properties:
+        role:
+          type: string
+          enum: [system, user, assistant, tool]
+        content:
+          type: string
+        tool_call_id:
+          type: string
+    ChatCompletionRequest:
+      type: object
+      required: [model, messages]
+      properties:
+        model:
+          type: string
+        messages:
+          type: array
+          minItems: 1
+          items:
+            $ref: "#/components/schemas/ChatMessage"
+        temperature:
+          type: number
+          minimum: 0
+          maximum: 2
+          default: 0.0
+        seed:
+          type: integer
+        max_tokens:
+          type: integer
+          minimum: 1
+        stream:
+          type: boolean
+          default: false
+    ChatCompletionResponse:
+      type: object
+      required: [id, object, created, model, choices, quarkkeep_audit]
+      properties:
+        id:
+          type: string
+        object:
+          type: string
+          const: chat.completion
+        created:
+          type: integer
+        model:
+          type: string
+        choices:
+          type: array
+          items:
+            type: object
+            required: [index, message, finish_reason]
+            properties:
+              index:
+                type: integer
+              message:
+                $ref: "#/components/schemas/ChatMessage"
+              finish_reason:
+                type: string
+                enum: [stop, length, tool_calls, policy_denied]
+        quarkkeep_audit:
+          type: object
+          required: [trace_id, tool_calls_evaluated, tool_calls_denied, retries]
+          properties:
+            trace_id:
+              type: string
+            tool_calls_evaluated:
+              type: integer
+            tool_calls_denied:
+              type: integer
+            retries:
+              type: integer

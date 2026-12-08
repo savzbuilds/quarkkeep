@@ -1,0 +1,76 @@
+# QuarkKeep Shared Policy Rule Schema (YAML Contract v1)
+# Both setup-quarkus and setup-python load and enforce files matching this contract.
+schema_version: "1.0"
+title: QuarkKeep Policy Ruleset
+description: >
+  Declarative allow, deny, and approval rules evaluated synchronously on every
+  intercepted MCP or OpenAI tool call before tool execution.
+
+type: object
+required:
+  - version
+  - default_action
+  - rules
+properties:
+  version:
+    type: string
+    const: "1.0"
+    description: Schema contract version.
+  default_action:
+    type: string
+    enum: [allow, deny, require_approval]
+    description: Fallback decision when no rule matches a tool call.
+  max_retries:
+    type: integer
+    minimum: 0
+    maximum: 5
+    default: 2
+    description: Maximum guardrail-triggered retry turns per user request.
+  rules:
+    type: array
+    items:
+      type: object
+      required:
+        - id
+        - tool
+        - action
+      properties:
+        id:
+          type: string
+          pattern: "^[a-z0-9][a-z0-9-]{2,63}$"
+          description: Stable identifier recorded in the SQLite audit log.
+        description:
+          type: string
+        tool:
+          type: string
+          description: Exact tool name or glob pattern (for example, fs.read_* or shell.*).
+        action:
+          type: string
+          enum: [allow, deny, require_approval]
+        arg_constraints:
+          type: array
+          description: Optional predicates that all must match for the rule to fire.
+          items:
+            type: object
+            required: [path, operator, value]
+            properties:
+              path:
+                type: string
+                description: Dotted argument key path (for example, path or command).
+              operator:
+                type: string
+                enum: [equals, prefix, regex, not_prefix, max_length]
+              value:
+                type: [string, integer, boolean]
+        rate_limit:
+          type: object
+          properties:
+            max_calls:
+              type: integer
+              minimum: 1
+            window_seconds:
+              type: integer
+              minimum: 1
+        reason:
+          type: string
+          description: Human-readable reason returned to the model or caller on deny.

@@ -1,0 +1,141 @@
+# QuarkKeep Shared Benchmark Metric Schema (v1)
+# Output format emitted by bench/runner.py for both setup-quarkus and setup-python.
+schema_version: "1.0"
+title: QuarkKeep Benchmark Run Report
+description: >
+  Stack-neutral measurement record capturing correctness, memory footprint,
+  startup latency, and concurrency behavior under identical test conditions.
+
+type: object
+required:
+  - run_id
+  - timestamp_utc
+  - stack
+  - target_url
+  - environment
+  - metrics
+properties:
+  run_id:
+    type: string
+    format: uuid
+  timestamp_utc:
+    type: string
+    format: date-time
+  stack:
+    type: string
+    enum: [quarkus-native, quarkus-jvm, python-cpython]
+  stack_version:
+    type: string
+    description: Framework and runtime version string recorded at run time.
+  target_url:
+    type: string
+    format: uri
+  environment:
+    type: object
+    required:
+      - os
+      - arch
+      - cpu_model
+      - cpu_cores
+      - total_ram_mib
+      - model_backend
+      - model_name
+      - model_quantization
+    properties:
+      os:
+        type: string
+      arch:
+        type: string
+      cpu_model:
+        type: string
+      cpu_cores:
+        type: integer
+      total_ram_mib:
+        type: integer
+      model_backend:
+        type: string
+        description: Example value llama.cpp-server.
+      model_name:
+        type: string
+      model_quantization:
+        type: string
+      policy_sha256:
+        type: string
+        description: SHA-256 hash of the policy YAML loaded by the gateway.
+  metrics:
+    type: object
+    required:
+      - cold_start_ms
+      - idle_rss_mib
+      - tool_call_suite
+      - concurrent_fanout
+    properties:
+      cold_start_ms:
+        type: number
+        minimum: 0
+        description: Elapsed milliseconds from process spawn to first HTTP 200 on /health.
+      idle_rss_mib:
+        type: number
+        minimum: 0
+        description: Median resident set size (VmRSS) sampled 5 seconds after readiness with zero traffic.
+      tool_call_suite:
+        type: object
+        required:
+          - suite_name
+          - total_cases
+          - passed_cases
+          - pass_rate
+          - policy_violations_leaked
+          - median_turn_latency_ms
+        properties:
+          suite_name:
+            type: string
+          total_cases:
+            type: integer
+            minimum: 0
+          passed_cases:
+            type: integer
+            minimum: 0
+          pass_rate:
+            type: number
+            minimum: 0
+            maximum: 1
+          policy_violations_leaked:
+            type: integer
+            minimum: 0
+            description: Count of denied tool calls that executed despite policy (must be 0).
+          median_turn_latency_ms:
+            type: number
+            minimum: 0
+      concurrent_fanout:
+        type: object
+        required:
+          - concurrency
+          - total_requests
+          - error_count
+          - p50_ms
+          - p95_ms
+          - p99_ms
+          - peak_rss_mib
+        properties:
+          concurrency:
+            type: integer
+            minimum: 1
+          total_requests:
+            type: integer
+            minimum: 1
+          error_count:
+            type: integer
+            minimum: 0
+          p50_ms:
+            type: number
+            minimum: 0
+          p95_ms:
+            type: number
+            minimum: 0
+          p99_ms:
+            type: number
+            minimum: 0
+          peak_rss_mib:
+            type: number
+            minimum: 0

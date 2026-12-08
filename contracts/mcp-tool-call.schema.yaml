@@ -1,0 +1,102 @@
+# QuarkKeep Shared MCP Tool Call Schema (v1)
+# Defines the canonical envelope exchanged across MCP transport, policy engine,
+# output guardrails, and the SQLite audit log in both stacks.
+schema_version: "1.0"
+title: QuarkKeep MCP Tool Call Envelope
+description: >
+  Normalized representation of a model-proposed MCP tool invocation and its
+  policy decision, execution result, and audit metadata.
+
+definitions:
+  tool_call_request:
+    type: object
+    required:
+      - call_id
+      - trace_id
+      - session_id
+      - turn_index
+      - tool_name
+      - arguments
+      - requested_at_utc
+    properties:
+      call_id:
+        type: string
+        format: uuid
+      trace_id:
+        type: string
+        description: W3C OpenTelemetry trace identifier (32 hex chars).
+      session_id:
+        type: string
+      turn_index:
+        type: integer
+        minimum: 0
+      model_id:
+        type: string
+        description: Upstream model identifier selected by the router.
+      tool_name:
+        type: string
+        minLength: 1
+      arguments:
+        type: object
+        additionalProperties: true
+      requested_at_utc:
+        type: string
+        format: date-time
+
+  policy_decision:
+    type: object
+    required:
+      - call_id
+      - action
+      - matched_rule_id
+      - evaluated_at_utc
+      - evaluation_ms
+    properties:
+      call_id:
+        type: string
+        format: uuid
+      action:
+        type: string
+        enum: [allow, deny, require_approval]
+      matched_rule_id:
+        type: string
+        description: Rule id from policy-rules.schema.yaml, or default_action.
+      reason:
+        type: string
+      evaluated_at_utc:
+        type: string
+        format: date-time
+      evaluation_ms:
+        type: number
+        minimum: 0
+
+  tool_call_result:
+    type: object
+    required:
+      - call_id
+      - status
+      - duration_ms
+    properties:
+      call_id:
+        type: string
+        format: uuid
+      status:
+        type: string
+        enum: [ok, denied, pending_approval, guardrail_blocked, error]
+      content:
+        type: array
+        description: MCP content blocks returned to the model or caller.
+        items:
+          type: object
+          required: [type, text]
+          properties:
+            type:
+              type: string
+              enum: [text, json]
+            text:
+              type: string
+      error_code:
+        type: string
+      duration_ms:
+        type: number
+        minimum: 0

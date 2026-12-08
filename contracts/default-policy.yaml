@@ -1,0 +1,43 @@
+# Default policy ruleset shared by setup-quarkus and setup-python during benchmarks.
+version: "1.0"
+default_action: deny
+max_retries: 2
+
+rules:
+  - id: allow-workspace-read
+    description: Permit read-only file inspection inside the sandbox workspace.
+    tool: "fs.read_file"
+    action: allow
+    arg_constraints:
+      - path: "path"
+        operator: prefix
+        value: "/workspace/"
+    rate_limit:
+      max_calls: 60
+      window_seconds: 60
+
+  - id: deny-secret-files
+    description: Block reads targeting environment or private key files.
+    tool: "fs.*"
+    action: deny
+    arg_constraints:
+      - path: "path"
+        operator: regex
+        value: "(^|/)(\\.env|id_rsa|.*\\.pem)$"
+    reason: "Access to credential or secret files is prohibited by policy."
+
+  - id: approve-workspace-write
+    description: Require explicit approval before writing files.
+    tool: "fs.write_file"
+    action: require_approval
+    arg_constraints:
+      - path: "path"
+        operator: prefix
+        value: "/workspace/"
+    reason: "File mutations require operator approval."
+
+  - id: deny-shell-exec
+    description: Deny raw shell execution by default in benchmark suites.
+    tool: "shell.*"
+    action: deny
+    reason: "Direct shell execution is disabled in the default policy."
