@@ -1,22 +1,25 @@
 # QuarkKeep
 
-QuarkKeep is a policy-gated local AI and MCP gateway paired with a reproducible side-by-side comparison of Quarkus 4 and Python 3.14 for local GenAI orchestration. Every tool call passes through explicit YAML policy rules, model routing, and output guardrails, while both stacks run against the same HTTP benchmark suite so trade-offs in correctness, memory footprint, startup latency, and concurrency are measured directly.
+QuarkKeep is a policy-gated local AI and MCP gateway paired with a reproducible side-by-side comparison of Quarkus 4 on JDK 25 LTS and Python 3.15 for local GenAI orchestration. Every tool call passes through explicit YAML policy rules, model routing, and output guardrails, while both stacks run against the same HTTP benchmark suite so trade-offs in correctness, memory footprint, startup latency, and concurrency are measured directly.
 
-See the full design, version pins, sequence flow, and fairness matrix in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+See the full design, version pins, sequence flow, and fairness matrix in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), and the system diagram in [docs/img/2026-12-09-quarkkeep-architecture.png](docs/img/2026-12-09-quarkkeep-architecture.png).
+
+![QuarkKeep Architecture](docs/img/2026-12-09-quarkkeep-architecture.png)
 
 ## Repository Layout
 
 - `contracts/`: Shared schemas first (YAML policy rules, default policy, MCP tool-call envelope, OpenAI-compatible OpenAPI 3.1 contract, and benchmark metric report schema).
-- `setup-quarkus/`: Quarkus `4.0.1` gateway on OpenJDK Temurin `27.0.1` with virtual threads, Jakarta REST 4.0, SmallRye OpenAPI, `quarkus-langchain4j` `2.0.0`, `quarkus-mcp-server-http` `2.1.0`, Micrometer plus OpenTelemetry, `quarkus-jdbc-sqlite4j` audit logging, and a Mandrel 25 GraalVM native profile.
-- `setup-python/`: Python `3.14` (`3.14.10`) baseline with FastAPI `0.165.2`, Pydantic v2 `2.14.4`, LangGraph `1.2.25`, `langchain-openai` `1.8.8`, official `mcp` SDK `2.3.0`, OpenTelemetry Python `1.46.1`, stdlib `sqlite3`, and `uv`.
+- `setup-quarkus/`: Quarkus `4.0.1` gateway targeting JDK 25 LTS (`release=25`) with virtual threads, Jakarta REST 4.0, SmallRye OpenAPI, `quarkus-langchain4j` `2.0.0`, `quarkus-mcp-server-http` `2.1.0`, Micrometer plus OpenTelemetry, `quarkus-jdbc-sqlite4j` audit logging, and a Mandrel 25 GraalVM native profile.
+- `setup-python/`: Python `3.15` (`3.15.3` via `uv`) baseline with FastAPI `0.165.2`, Pydantic v2 `2.14.4`, LangGraph `1.2.25`, `langchain-openai` `1.8.8`, official `mcp` SDK `2.3.0`, OpenTelemetry Python `1.46.1`, and stdlib `sqlite3`.
 - `bench/`: Stack-neutral HTTP benchmark runner measuring multi-turn tool-calling pass rate, idle RSS, cold start, and concurrent fan-out.
-- `docs/`: Software architecture specification ([docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)).
+- `docs/`: Software architecture specification ([docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)) and architecture diagram ([docs/img/2026-12-09-quarkkeep-architecture.png](docs/img/2026-12-09-quarkkeep-architecture.png)).
+- `tools/`: Reproducible diagram generator ([tools/make_architecture_diagram.py](tools/make_architecture_diagram.py)).
 
 ## Architecture Summary
 
 Both gateways implement the exact same OpenAI-compatible HTTP surface (`/health`, `/v1/models`, `/v1/chat/completions`), the same Streamable HTTP MCP surface (`/mcp`), the same YAML policy engine, and the same SQLite WAL audit schema, backed by a single local `llama.cpp` server.
 
-Benchmark runs evaluate three targets under identical conditions: `quarkus-native`, `quarkus-jvm`, and `python-cpython`.
+Benchmark runs evaluate three targets on each ecosystem's production-recommended baseline: `quarkus-native` (Mandrel 25), `quarkus-jvm` (Temurin 25 LTS), and `python-cpython` (CPython 3.15 via `uv`). Local developer machines may run newer or adjacent toolchains during editing, while benchmark runs stay pinned to these baselines.
 
 ## Roadmap
 

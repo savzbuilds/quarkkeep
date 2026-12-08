@@ -8,12 +8,12 @@
     <artifactId>quarkkeep-gateway</artifactId>
     <version>0.1.0-SNAPSHOT</version>
     <name>QuarkKeep Quarkus Gateway</name>
-    <description>Policy-gated local AI and MCP gateway on Quarkus 4 and JDK 27.</description>
+    <description>Policy-gated local AI and MCP gateway on Quarkus 4 and JDK 25 LTS.</description>
 
     <properties>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
-        <maven.compiler.release>27</maven.compiler.release>
+        <maven.compiler.release>25</maven.compiler.release>
         <compiler-plugin.version>3.14.0</compiler-plugin.version>
         <surefire-plugin.version>3.5.3</surefire-plugin.version>
 
@@ -170,8 +170,7 @@
                 </property>
             </activation>
             <properties>
-                <!-- GraalVM / Mandrel 25 LTS targets JDK 25 bytecode -->
-                <maven.compiler.release>25</maven.compiler.release>
+                <!-- Shares the JDK 25 LTS bytecode release level with default JVM builds -->
                 <quarkus.native.enabled>true</quarkus.native.enabled>
                 <quarkus.package.jar.enabled>false</quarkus.package.jar.enabled>
             </properties>
