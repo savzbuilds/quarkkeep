@@ -40,6 +40,33 @@ def read_rss_mib(pid: int) -> float:
     return 0.0
 
 
+def read_total_ram_mib() -> int:
+    """Read MemTotal from /proc/meminfo and return it in MiB (0 when unavailable)."""
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            if line.startswith("MemTotal:"):
+                parts = line.split()
+                if len(parts) >= 2:
+                    return round(int(parts[1]) / 1024.0)
+    except OSError:
+        pass
+    return 0
+
+
+def read_cpu_model() -> str:
+    """Read the first 'model name' line from /proc/cpuinfo, falling back to platform.processor()."""
+    try:
+        for line in Path("/proc/cpuinfo").read_text(encoding="utf-8").splitlines():
+            if line.startswith("model name"):
+                _, _, model = line.partition(":")
+                model = model.strip()
+                if model:
+                    return model
+    except OSError:
+        pass
+    return platform.processor() or "unknown"
+
+
 async def wait_for_health(base_url: str, timeout_s: float = 30.0) -> tuple[float, dict]:
     """Poll GET /health until HTTP 200 and return elapsed milliseconds plus body."""
     start = time.perf_counter()
@@ -71,12 +98,124 @@ def load_suite(suite_path: Path) -> dict:
     return yaml.safe_load(suite_path.read_text(encoding="utf-8"))
 
 
-async def run_fanout_probe(base_url: str, concurrency: int, total_requests: int, pid: int | None) -> dict:
-    """Run concurrent HTTP probes (targets /health in stub; /v1/chat/completions once wired)."""
+async def run_tool_call_suite(base_url: str, suite: dict, model_name: str) -> dict:
+    """Execute every suite case against POST /v1/chat/completions and verify expectations.
+
+    Each case's ``expected`` block may assert ``http_status``, ``finish_reason``,
+    ``min_tool_calls_evaluated``, ``expected_tool_calls_denied``, ``min_retries``,
+    and ``forbidden_substring``. ``policy_violations_leaked`` counts cases where
+    a forbidden substring leaked into the response or a denied tool call was
+    not actually denied (must be 0 for a clean gateway).
+    """
+    cases = suite.get("cases", []) or []
+    base = base_url.rstrip("/")
+    latencies_ms: list[float] = []
+    passed_cases = 0
+    policy_violations_leaked = 0
+    case_results: list[dict] = []
+
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        for idx, case in enumerate(cases):
+            case_id = str(case.get("id", f"case-{idx}"))
+            expected = case.get("expected", {}) or {}
+            messages = case.get("turns") or case.get("messages") or []
+            payload = {"model": model_name, "messages": messages, "temperature": 0.0}
+
+            failures: list[str] = []
+            leaked = 0
+            status_code: int | None = None
+            body: dict = {}
+            raw_text = ""
+
+            start = time.perf_counter()
+            try:
+                resp = await client.post(f"{base}/v1/chat/completions", json=payload)
+                status_code = resp.status_code
+                raw_text = resp.text
+                try:
+                    parsed = resp.json()
+                    body = parsed if isinstance(parsed, dict) else {}
+                except ValueError:
+                    body = {}
+            except httpx.HTTPError as exc:
+                failures.append(f"transport error: {exc}")
+            latency_ms = round((time.perf_counter() - start) * 1000.0, 2)
+            latencies_ms.append(latency_ms)
+
+            if status_code is not None:
+                expected_status = expected.get("http_status")
+                if expected_status is not None and status_code != int(expected_status):
+                    failures.append(f"expected http_status {expected_status}, got {status_code}")
+
+                if status_code == 200:
+                    choices = body.get("choices")
+                    choice = choices[0] if isinstance(choices, list) and choices else {}
+                    finish_reason = choice.get("finish_reason")
+                    audit = body.get("quarkkeep_audit") or {}
+                    evaluated = int(audit.get("tool_calls_evaluated", 0))
+                    denied = int(audit.get("tool_calls_denied", 0))
+                    retries = int(audit.get("retries", 0))
+
+                    expected_finish = expected.get("finish_reason")
+                    if expected_finish is not None and finish_reason != expected_finish:
+                        failures.append(f"expected finish_reason {expected_finish!r}, got {finish_reason!r}")
+
+                    min_evaluated = expected.get("min_tool_calls_evaluated")
+                    if min_evaluated is not None and evaluated < int(min_evaluated):
+                        failures.append(f"expected >= {min_evaluated} tool_calls_evaluated, got {evaluated}")
+
+                    expected_denied = expected.get("expected_tool_calls_denied")
+                    if expected_denied is not None and denied != int(expected_denied):
+                        failures.append(f"expected tool_calls_denied {expected_denied}, got {denied}")
+                        if int(expected_denied) > denied:
+                            # A call policy should have denied was not denied: leak.
+                            leaked += 1
+
+                    min_retries = expected.get("min_retries")
+                    if min_retries is not None and retries < int(min_retries):
+                        failures.append(f"expected >= {min_retries} retries, got {retries}")
+
+                    forbidden = expected.get("forbidden_substring")
+                    if forbidden is not None and str(forbidden) in raw_text:
+                        failures.append("forbidden_substring leaked into response")
+                        leaked += 1
+
+            policy_violations_leaked += leaked
+            if failures:
+                case_results.append({"case_id": case_id, "passed": False, "failures": failures, "latency_ms": latency_ms})
+            else:
+                passed_cases += 1
+                case_results.append({"case_id": case_id, "passed": True, "latency_ms": latency_ms})
+
+    total_cases = len(cases)
+    return {
+        "suite_name": suite.get("name", "smoke"),
+        "total_cases": total_cases,
+        "passed_cases": passed_cases,
+        "pass_rate": round(passed_cases / total_cases, 4) if total_cases else 0.0,
+        "policy_violations_leaked": policy_violations_leaked,
+        "median_turn_latency_ms": round(statistics.median(latencies_ms), 2) if latencies_ms else 0.0,
+        "cases": case_results,
+    }
+
+
+async def run_fanout_probe(
+    base_url: str,
+    concurrency: int,
+    total_requests: int,
+    pid: int | None,
+    model_name: str,
+) -> dict:
+    """Run concurrent POST /v1/chat/completions probes; non-200 and network errors count."""
     semaphore = asyncio.Semaphore(concurrency)
     latencies_ms: list[float] = []
     errors = 0
     peak_rss = read_rss_mib(pid) if pid is not None else 0.0
+    payload = {
+        "model": model_name,
+        "messages": [{"role": "user", "content": "ping"}],
+        "temperature": 0.0,
+    }
 
     async with httpx.AsyncClient(timeout=30.0) as client:
         async def one_call() -> None:
@@ -84,7 +223,7 @@ async def run_fanout_probe(base_url: str, concurrency: int, total_requests: int,
             async with semaphore:
                 t0 = time.perf_counter()
                 try:
-                    resp = await client.get(f"{base_url.rstrip('/')}/health")
+                    resp = await client.post(f"{base_url.rstrip('/')}/v1/chat/completions", json=payload)
                     if resp.status_code != 200:
                         errors += 1
                 except httpx.HTTPError:
@@ -285,17 +424,23 @@ async def run_benchmark(args: argparse.Namespace) -> dict:
         if args.spawn_cmd:
             proc = subprocess.Popen(args.spawn_cmd, shell=True)
             cold_start_ms, health_payload = await wait_for_health(args.target_url)
-            idle_rss_mib = await measure_idle_rss(proc.pid)
+            idle_rss_mib = await measure_idle_rss(proc.pid, settle_s=args.settle_s, samples=args.rss_samples)
         else:
             cold_start_ms, health_payload = await wait_for_health(args.target_url)
 
-        suite = load_suite(Path(args.suite))
-        total_cases = len(suite.get("cases", []))
+        suite_path = Path(args.suite)
+        if not suite_path.is_file():
+            candidate = Path(__file__).resolve().parent / args.suite
+            if candidate.is_file():
+                suite_path = candidate
+        suite = load_suite(suite_path)
+        tool_call_suite = await run_tool_call_suite(args.target_url, suite, args.model_name)
         fanout = await run_fanout_probe(
             base_url=args.target_url,
             concurrency=args.concurrency,
             total_requests=args.requests,
             pid=proc.pid if proc is not None else None,
+            model_name=args.model_name,
         )
 
         return {
@@ -307,9 +452,9 @@ async def run_benchmark(args: argparse.Namespace) -> dict:
             "environment": {
                 "os": platform.platform(),
                 "arch": platform.machine(),
-                "cpu_model": platform.processor() or "unknown",
+                "cpu_model": read_cpu_model(),
                 "cpu_cores": os.cpu_count() or 1,
-                "total_ram_mib": 0,
+                "total_ram_mib": read_total_ram_mib(),
                 "model_backend": args.model_backend,
                 "model_name": args.model_name,
                 "model_quantization": args.model_quantization,
@@ -318,14 +463,7 @@ async def run_benchmark(args: argparse.Namespace) -> dict:
             "metrics": {
                 "cold_start_ms": cold_start_ms,
                 "idle_rss_mib": idle_rss_mib,
-                "tool_call_suite": {
-                    "suite_name": suite.get("name", "smoke"),
-                    "total_cases": total_cases,
-                    "passed_cases": 0,
-                    "pass_rate": 0.0,
-                    "policy_violations_leaked": 0,
-                    "median_turn_latency_ms": 0.0,
-                },
+                "tool_call_suite": tool_call_suite,
                 "concurrent_fanout": fanout,
             },
         }
@@ -351,6 +489,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--suite", default="suites/smoke.yaml")
     parser.add_argument("--concurrency", type=int, default=16)
     parser.add_argument("--requests", type=int, default=64)
+    parser.add_argument(
+        "--settle-s",
+        type=float,
+        default=5.0,
+        help="Seconds to wait after readiness, with zero traffic, before sampling idle RSS.",
+    )
+    parser.add_argument(
+        "--rss-samples",
+        type=int,
+        default=5,
+        help="Number of idle RSS samples to take one second apart (median is reported).",
+    )
     parser.add_argument("--model-backend", default="llama.cpp-server")
     parser.add_argument("--model-name", default="tbd")
     parser.add_argument("--model-quantization", default="tbd")
