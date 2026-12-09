@@ -11,7 +11,7 @@ See the full design, version pins, sequence flow, and fairness matrix in [docs/A
 - `contracts/`: Shared schemas first (YAML policy rules, default policy, MCP tool-call envelope, OpenAI-compatible OpenAPI 3.1 contract, and benchmark metric report schema).
 - `setup-quarkus/`: Quarkus `4.0.1` gateway targeting JDK 25 LTS (`release=25`) with virtual threads, Jakarta REST 4.0, SmallRye OpenAPI, `quarkus-langchain4j` `2.0.0`, `quarkus-mcp-server-http` `2.1.0`, Micrometer plus OpenTelemetry, `quarkus-jdbc-sqlite4j` audit logging, and a Mandrel 25 GraalVM native profile.
 - `setup-python/`: Python `3.15` (`3.15.3` via `uv`) baseline with FastAPI `0.165.2`, Pydantic v2 `2.14.4`, LangGraph `1.2.25`, `langchain-openai` `1.8.8`, official `mcp` SDK `2.3.0`, OpenTelemetry Python `1.46.1`, and stdlib `sqlite3`.
-- `bench/`: Stack-neutral HTTP benchmark runner measuring multi-turn tool-calling pass rate, idle RSS, cold start, and concurrent fan-out.
+- `bench/`: Stack-neutral HTTP benchmark runner measuring multi-turn tool-calling pass rate, idle RSS, cold start, concurrent fan-out, and reproducible concurrency sweeps (`--mode load`).
 - `docs/`: Software architecture specification ([docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)) and architecture diagram ([docs/img/2026-12-09-quarkkeep-architecture.png](docs/img/2026-12-09-quarkkeep-architecture.png)).
 - `tools/`: Reproducible diagram generator ([tools/make_architecture_diagram.py](tools/make_architecture_diagram.py)).
 - `docker-compose.yml`: Both gateway containers side by side, with an identical environment-variable interface, identical volume mounts, and identical resource ceilings. Each stack also carries its own `Dockerfile` and `.dockerignore`.
@@ -134,6 +134,61 @@ from the cgroup instead:
 docker stats --no-stream \
   quarkkeep-quarkkeep-quarkus-1 quarkkeep-quarkkeep-python-1
 ```
+
+### Load sweep across concurrency tiers
+
+`--mode load` stress-tests one gateway across a ladder of concurrency tiers and
+emits one structured record per tier, so the two containers can be compared
+point for point:
+
+```console
+cd bench
+uv run runner.py --mode load --stack quarkus-jvm \
+  --target-url http://127.0.0.1:8081 \
+  --model-backend mock-llm --model-name local-default \
+  --concurrencies 1,16,32,64 --requests-per-tier 128 --workload mixed \
+  --container-name quarkkeep-quarkkeep-quarkus-1 \
+  --output results/load-quarkus-jvm-container.json
+
+uv run runner.py --mode load --stack python-cpython \
+  --target-url http://127.0.0.1:8082 \
+  --model-backend mock-llm --model-name local-default \
+  --concurrencies 1,16,32,64 --requests-per-tier 128 --workload mixed \
+  --container-name quarkkeep-quarkkeep-python-1 \
+  --output results/load-python-cpython-container.json
+```
+
+| Flag | Default | Purpose |
+| --- | --- | --- |
+| `--concurrencies` | `1,16,32,64` | Comma-separated concurrency tiers to sweep. |
+| `--requests-per-tier` | `128` | Requests fired at each tier. |
+| `--workload` | `mixed` | `chat-heavy`, `tool-audit`, or `mixed`. |
+| `--container-name` | *(none)* | Container sampled with `docker stats --no-stream` before and after every tier. |
+
+Each tier runs behind an eight-request warmup so a JVM's JIT and CPython's
+pools are both hot, then fires `--requests-per-tier` requests through a single
+shared `httpx.AsyncClient` limited to `max(concurrency, 128)` connections.
+Reported per tier: `rps`, `p50_ms`, `p95_ms`, `p99_ms`, `max_ms`,
+`error_count`, plus `container_mem_after` / `container_cpu_after` when a
+container name is given. The runner exits nonzero if any request deviates from
+the outcome its workload expects.
+
+Workloads:
+
+- **`chat-heavy`** — a deterministic ~4 KB clean-prose prompt per turn, so the
+  input guardrail scans a full prompt body with all five patterns, the mock LLM
+  answers with a ~500-character paragraph, and the output guardrail scans
+  realistic output text with all six patterns.
+- **`tool-audit`** — a prompt referencing `/workspace/README.md`, which drives
+  the two-turn tool-call loop: `PolicyEngine` evaluation, a SQLite WAL audit
+  write, and an output-guardrail scan of the final answer.
+- **`mixed`** — the two above plus prompt-injection turns at 50% / 30% / 20%,
+  interleaved with a fixed seed. Injection turns are rejected with HTTP 403 by
+  the input guardrail, which is the expected outcome and counts as a success.
+
+Because the request sequence is generated from fixed prompts and a fixed seed,
+both gateways are driven with byte-identical traffic, and re-running a sweep
+reproduces the same sequence.
 
 ### Teardown
 
