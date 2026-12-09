@@ -101,7 +101,13 @@ public class AuditRepository {
         }
     }
 
-    private static void ensureParentDirectory(String url) {
+    /**
+     * Create the parent directory of a file-backed SQLite URL.
+     *
+     * <p>Package-private because {@link ApprovalRepository} opens the very same database file
+     * through its own connection and must not assume this bean was initialised first.
+     */
+    static void ensureParentDirectory(String url) {
         if (url == null) {
             return;
         }

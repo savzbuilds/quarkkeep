@@ -5,6 +5,8 @@ import dev.quarkkeep.api.ChatCompletionModels.ChatCompletionRequest;
 import dev.quarkkeep.api.ChatCompletionModels.ChatCompletionResponse;
 import dev.quarkkeep.api.ChatCompletionModels.ChatMessage;
 import dev.quarkkeep.api.ChatCompletionModels.QuarkKeepAuditSummary;
+import dev.quarkkeep.audit.ApprovalRecord;
+import dev.quarkkeep.audit.ApprovalRepository;
 import dev.quarkkeep.audit.AuditRecord;
 import dev.quarkkeep.audit.AuditRepository;
 import dev.quarkkeep.guardrails.GuardrailModels.GuardrailDecision;
@@ -44,8 +46,10 @@ import tools.jackson.databind.node.MissingNode;
  *       prompt-injection attempt costs zero inference and never reaches the LLM.</li>
  *   <li><b>Policy-gated tool calls.</b> Every proposed tool call is evaluated against the YAML
  *       policy and written to the SQLite audit log before any tool result is fed back to the
- *       model. {@code deny} and {@code require_approval} both collapse into a synthetic denial
- *       tool message, so the model learns the call was refused instead of retrying it forever.</li>
+ *       model. A {@code deny} collapses into a synthetic denial tool message, and a
+ *       {@code require_approval} into a synthetic {@code pending_approval} message carrying the
+ *       id of the durable {@code tool_approvals} ticket, so the model learns the call was refused
+ *       or held instead of retrying it forever.</li>
  *   <li><b>Bounded output guard.</b> Guardrail failures retry with corrective feedback at most
  *       {@code policy.max_retries} times, and the final failure returns a safe placeholder.
  *       Blocked model output is never echoed to the client.</li>
@@ -59,6 +63,9 @@ public class ChatOrchestrator {
 
     public static final String MALFORMED_ARGUMENTS_RULE_ID = "malformed_tool_arguments";
     public static final String POLICY_DENIED_ERROR_CODE = "policy_denied";
+    public static final String APPROVAL_REQUIRED_ERROR_CODE = "approval_required";
+
+    public static final String DEFAULT_APPROVAL_REASON = "Approval required by policy.";
 
     private static final String EXECUTION_OK = "ok";
     private static final String EXECUTION_DENIED = "denied";
@@ -76,6 +83,9 @@ public class ChatOrchestrator {
 
     @Inject
     AuditRepository auditRepository;
+
+    @Inject
+    ApprovalRepository approvalRepository;
 
     @Inject
     OpenAiModelClient modelClient;
@@ -255,15 +265,32 @@ public class ChatOrchestrator {
             toolPayload.put("status", EXECUTION_OK);
             toolPayload.put("tool", toolName);
             toolPayload.put("arguments", arguments);
-        } else {
-            boolean pendingApproval = PolicyAction.REQUIRE_APPROVAL.wireValue().equals(decisionAction);
-            executionStatus = pendingApproval ? EXECUTION_PENDING_APPROVAL : EXECUTION_DENIED;
+        } else if (PolicyAction.REQUIRE_APPROVAL.wireValue().equals(decisionAction)) {
+            executionStatus = EXECUTION_PENDING_APPROVAL;
             counters.toolCallsDenied++;
-            String fallback = pendingApproval ? "Approval required by policy." : "Denied by policy.";
+            String approvalReason = reason != null ? reason : DEFAULT_APPROVAL_REASON;
+            ApprovalRecord ticket = approvalRepository.createPending(
+                    callId,
+                    traceId,
+                    sessionId,
+                    toolName,
+                    arguments,
+                    matchedRuleId,
+                    approvalReason);
+            // The ticket id travels with the tool message so the model can surface the hold to
+            // the user instead of blindly re-proposing the same call.
+            toolPayload = new LinkedHashMap<>();
+            toolPayload.put("status", EXECUTION_PENDING_APPROVAL);
+            toolPayload.put("error_code", APPROVAL_REQUIRED_ERROR_CODE);
+            toolPayload.put("approval_id", ticket.approvalId());
+            toolPayload.put("reason", approvalReason);
+        } else {
+            executionStatus = EXECUTION_DENIED;
+            counters.toolCallsDenied++;
             toolPayload = new LinkedHashMap<>();
             toolPayload.put("status", EXECUTION_DENIED);
             toolPayload.put("error_code", POLICY_DENIED_ERROR_CODE);
-            toolPayload.put("reason", reason != null ? reason : fallback);
+            toolPayload.put("reason", reason != null ? reason : "Denied by policy.");
         }
 
         auditRepository.record(new AuditRecord(

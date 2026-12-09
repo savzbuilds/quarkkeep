@@ -1,5 +1,8 @@
 package dev.quarkkeep.api;
 
+import dev.quarkkeep.api.ApprovalModels.ApprovalDecisionRequest;
+import dev.quarkkeep.api.ApprovalModels.ApprovalDto;
+import dev.quarkkeep.api.ApprovalModels.ApprovalListResponse;
 import dev.quarkkeep.api.ChatCompletionModels.ChatCompletionChoice;
 import dev.quarkkeep.api.ChatCompletionModels.ChatCompletionRequest;
 import dev.quarkkeep.api.ChatCompletionModels.ChatCompletionResponse;
@@ -39,6 +42,9 @@ import io.quarkus.runtime.annotations.RegisterForReflection;
         ChatCompletionChoice.class,
         QuarkKeepAuditSummary.class,
         ChatCompletionResponse.class,
+        ApprovalDecisionRequest.class,
+        ApprovalListResponse.class,
+        ApprovalDto.class,
         PolicyAction.class,
 })
 public final class NativeReflectionConfig {

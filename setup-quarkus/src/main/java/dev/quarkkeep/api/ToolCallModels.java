@@ -38,12 +38,31 @@ public final class ToolCallModels {
             @JsonProperty("text") String text) {
     }
 
+    /**
+     * Outcome of one policy-gated tool call.
+     *
+     * <p>{@code approvalId} is optional on purpose: only {@code pending_approval} populates it,
+     * with the id of the {@code tool_approvals} ticket an operator can decide through
+     * {@code /v1/approvals}. Every other status leaves it null, so clients written against the
+     * pre-approval contract keep decoding this model unchanged.
+     */
     public record ToolCallResultDto(
             @JsonProperty("call_id") String callId,
             @JsonProperty("status") String status,
             @JsonProperty("content") List<ContentBlock> content,
             @JsonProperty("error_code") String errorCode,
-            @JsonProperty("duration_ms") double durationMs) {
+            @JsonProperty("duration_ms") double durationMs,
+            @JsonProperty("approval_id") String approvalId) {
+
+        /** Backwards-compatible constructor for the outcomes that never carry a ticket. */
+        public ToolCallResultDto(
+                String callId,
+                String status,
+                List<ContentBlock> content,
+                String errorCode,
+                double durationMs) {
+            this(callId, status, content, errorCode, durationMs, null);
+        }
     }
 
     public record ToolCallResponse(

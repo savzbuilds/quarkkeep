@@ -5,11 +5,14 @@ import dev.quarkkeep.api.ToolCallModels.PolicyDecisionDto;
 import dev.quarkkeep.api.ToolCallModels.ToolCallRequest;
 import dev.quarkkeep.api.ToolCallModels.ToolCallResponse;
 import dev.quarkkeep.api.ToolCallModels.ToolCallResultDto;
+import dev.quarkkeep.audit.ApprovalRecord;
+import dev.quarkkeep.audit.ApprovalRepository;
 import dev.quarkkeep.audit.AuditRecord;
 import dev.quarkkeep.audit.AuditRepository;
 import dev.quarkkeep.policy.PolicyAction;
 import dev.quarkkeep.policy.PolicyModels.PolicyDecision;
 import dev.quarkkeep.policy.PolicyService;
+import dev.quarkkeep.router.ChatOrchestrator;
 import dev.quarkkeep.router.OpenAiModelClient;
 import io.smallrye.common.annotation.RunOnVirtualThread;
 import jakarta.inject.Inject;
@@ -26,6 +29,12 @@ import tools.jackson.databind.ObjectMapper;
 
 /**
  * Policy-gated tool call proxy endpoint implementing POST /v1/tool-calls.
+ *
+ * <p>{@code allow} forwards the call upstream, {@code deny} answers with a synthetic denial, and
+ * {@code require_approval} neither executes nor denies: it raises a durable
+ * {@code tool_approvals} ticket (contracts/approvals.schema.yaml) and returns its id as
+ * {@code result.approval_id}, so the call can be decided later through {@code /v1/approvals}.
+ * Every outcome is written to {@code tool_audit_log} unchanged by that hand-off.
  */
 @Path("/v1/tool-calls")
 @Consumes(MediaType.APPLICATION_JSON)
@@ -40,6 +49,9 @@ public class ToolCallResource {
 
     @Inject
     AuditRepository auditRepository;
+
+    @Inject
+    ApprovalRepository approvalRepository;
 
     @Inject
     ObjectMapper objectMapper;
@@ -66,13 +78,24 @@ public class ToolCallResource {
         } else if (decision.action() == PolicyAction.REQUIRE_APPROVAL) {
             String msg = decision.reason() != null
                     ? decision.reason()
-                    : "Approval required by policy.";
+                    : ChatOrchestrator.DEFAULT_APPROVAL_REASON;
+            // The call is never executed; it becomes a ticket an operator can decide later
+            // through /v1/approvals, and the id is handed back to the caller.
+            ApprovalRecord ticket = approvalRepository.createPending(
+                    request.callId(),
+                    request.traceId(),
+                    request.sessionId(),
+                    request.toolName(),
+                    request.arguments(),
+                    decision.matchedRuleId(),
+                    msg);
             result = new ToolCallResultDto(
                     request.callId(),
                     "pending_approval",
                     List.of(new ContentBlock("text", msg)),
                     "approval_required",
-                    0.0);
+                    0.0,
+                    ticket.approvalId());
         } else {
             String msg = decision.reason() != null
                     ? decision.reason()
