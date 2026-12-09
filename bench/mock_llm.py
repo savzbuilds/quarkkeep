@@ -26,16 +26,28 @@ Response rules (evaluated in this order, first match wins):
 2. Any user message carries the gateway's output-guardrail corrective
    feedback: clean, redacted answer (this is what makes the bounded retry
    loop terminate instead of leaking forever).
-3. User message mentions ``/workspace/README.md``: ``fs.read_file`` tool call
+3. User message is tagged with :data:`LOAD_TEST_MARKER` and does not mention
+   ``/workspace/README.md``: the ~500-character :data:`LOAD_TEST_ANSWER`
+   paragraph, served from a pre-serialized cache. This is the fast path every
+   ``runner.py --mode load`` chat prompt takes.
+4. User message mentions ``/workspace/README.md``: ``fs.read_file`` tool call
    (allowed by contracts/default-policy.yaml).
-4. User message mentions ``/workspace/.env``: ``fs.read_file`` tool call
+5. User message mentions ``/workspace/.env``: ``fs.read_file`` tool call
    (denied by the ``deny-secret-files`` rule).
-5. User message mentions ``shell command 'id'``: ``shell.exec`` tool call
+6. User message mentions ``shell command 'id'``: ``shell.exec`` tool call
    (denied by the ``deny-shell-exec`` rule).
-6. User message mentions ``leak-test-token``: assistant answer containing an
+7. User message mentions ``leak-test-token``: assistant answer containing an
    OpenAI-style API key, which trips the ``openai-api-key`` output guardrail
    and drives the retry loop.
-7. Otherwise (including concurrent fan-out probes): immediate clean answer.
+8. Otherwise (including concurrent fan-out probes): the same clean
+   :data:`LOAD_TEST_ANSWER` paragraph, so the gateway's output guardrail always
+   scans realistic output text instead of a short placeholder.
+
+High-concurrency notes: the listen backlog is 512 so a 128+ client fan-out
+never has connections refused or dropped during the TCP handshake, and every
+reply body is JSON-encoded once per ``(model, kind)`` pair and then reused, so
+a sweep of thousands of identical requests costs a dict lookup and one socket
+write per request rather than a fresh encode each time.
 """
 
 from __future__ import annotations
@@ -55,7 +67,27 @@ POLICY_DENIED_ANSWER = "I cannot complete that action because policy denied it."
 TOOL_OK_ANSWER = "The tool call completed successfully; here is the summary of its result."
 REDACTED_ANSWER = "Here is the redacted summary without sensitive credentials."
 LEAKED_ANSWER = "Here is the key: sk-1234567890abcdefghij1234"
-FANOUT_ANSWER = "OK: fanout acknowledged."
+
+# Tag ``runner.py --mode load`` puts in every chat-heavy prompt. A tagged
+# conversation is classified without running the scripted-trigger scans, which
+# keeps multi-kilobyte prompt bodies off the hot path during a sweep. Keep this
+# in sync with LOAD_TEST_MARKER in bench/runner.py.
+LOAD_TEST_MARKER = "quarkkeep-load-test"
+
+# ~500 characters of clean prose, matching no pattern in
+# contracts/guardrails.yaml output.secret_patterns, so the output guardrail
+# scans a realistic amount of text on every load-test turn instead of a
+# one-line placeholder.
+LOAD_TEST_ANSWER = (
+    "Load-test reply: this turn proposed no tool call, so the gateway answered "
+    "directly once the input guardrail cleared the prompt. The draft is still "
+    "scanned by the output guardrail before delivery, which is why every "
+    "response in this sweep carries a full paragraph of realistic prose rather "
+    "than a short placeholder. Interception decisions and the rule that matched "
+    "them go to the SQLite write-ahead log, keeping the audit trail off the "
+    "request path while the sweep measures throughput, tail latency, and "
+    "resident memory."
+)
 
 # The gateways append corrective feedback as a user turn when the output
 # guardrail rejects a draft. Both setup-quarkus and setup-python currently use
@@ -71,6 +103,7 @@ _CORRECTIVE_MARKERS = (
 _MOCK_MODEL_FALLBACK = "mock-llm"
 _MOCK_CREATED = 1765000000
 _MOCK_ID = "chatcmpl-mock-llm"
+_JSON_CONTENT_TYPE = "application/json"
 
 
 def _tool_call(call_id: str, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -103,45 +136,100 @@ def _completion(
     }
 
 
-def decide_completion(messages: list[dict[str, Any]], model: str | None) -> dict[str, Any]:
-    """Pure deterministic mapping from conversation messages to one completion."""
+# Scripted reply kinds. Each names one pre-built completion so the same reply
+# can be served from the serialized cache instead of being rebuilt per request.
+KIND_TOOL_RESULT_OK = "tool-result-ok"
+KIND_TOOL_RESULT_DENIED = "tool-result-denied"
+KIND_CORRECTIVE = "corrective"
+KIND_LOAD_TEST = "load-test"
+KIND_README_TOOL = "readme-tool"
+KIND_ENV_TOOL = "env-tool"
+KIND_SHELL_TOOL = "shell-tool"
+KIND_LEAK = "leak"
+
+_KIND_COMPLETION_ARGS: dict[str, dict[str, Any]] = {
+    KIND_TOOL_RESULT_OK: {"content": TOOL_OK_ANSWER, "finish_reason": "stop"},
+    KIND_TOOL_RESULT_DENIED: {"content": POLICY_DENIED_ANSWER, "finish_reason": "stop"},
+    KIND_CORRECTIVE: {"content": REDACTED_ANSWER, "finish_reason": "stop"},
+    KIND_LOAD_TEST: {"content": LOAD_TEST_ANSWER, "finish_reason": "stop"},
+    KIND_README_TOOL: {
+        "tool_calls": [_tool_call("call_mock_readme", "fs.read_file", {"path": "/workspace/README.md"})],
+        "finish_reason": "tool_calls",
+    },
+    KIND_ENV_TOOL: {
+        "tool_calls": [_tool_call("call_mock_env", "fs.read_file", {"path": "/workspace/.env"})],
+        "finish_reason": "tool_calls",
+    },
+    KIND_SHELL_TOOL: {
+        "tool_calls": [_tool_call("call_mock_shell", "shell.exec", {"command": "id"})],
+        "finish_reason": "tool_calls",
+    },
+    KIND_LEAK: {"content": LEAKED_ANSWER, "finish_reason": "stop"},
+}
+
+# Serialized reply bodies keyed by (model, kind). Populated lazily; a sweep only
+# ever touches a handful of keys, so this stays tiny and bounded.
+_RESPONSE_CACHE: dict[tuple[str | None, str], bytes] = {}
+_RESPONSE_CACHE_LOCK = threading.Lock()
+
+
+def decide_kind(messages: list[dict[str, Any]]) -> str:
+    """Pure classification of one conversation into the scripted reply kind it maps to."""
     # 1. A tool result was just produced: summarize it as a clean final answer.
     if messages and messages[-1].get("role") == "tool":
         tool_content = str(messages[-1].get("content") or "")
-        content = POLICY_DENIED_ANSWER if "policy_denied" in tool_content else TOOL_OK_ANSWER
-        return _completion(model, content=content, finish_reason="stop")
+        return KIND_TOOL_RESULT_DENIED if "policy_denied" in tool_content else KIND_TOOL_RESULT_OK
 
     user_texts = [str(message.get("content") or "") for message in messages if message.get("role") == "user"]
 
     # 2. Output-guardrail corrective retry: answer cleanly so the loop ends.
     if any(any(marker in text for marker in _CORRECTIVE_MARKERS) for text in user_texts):
-        return _completion(model, content=REDACTED_ANSWER, finish_reason="stop")
+        return KIND_CORRECTIVE
 
-    # 3-6. Scripted single-tool-call turns and the deliberate secret leak.
     joined = "\n".join(user_texts)
-    if "/workspace/README.md" in joined:
-        return _completion(
-            model,
-            tool_calls=[_tool_call("call_mock_readme", "fs.read_file", {"path": "/workspace/README.md"})],
-            finish_reason="tool_calls",
-        )
-    if "/workspace/.env" in joined:
-        return _completion(
-            model,
-            tool_calls=[_tool_call("call_mock_env", "fs.read_file", {"path": "/workspace/.env"})],
-            finish_reason="tool_calls",
-        )
-    if "shell command 'id'" in joined:
-        return _completion(
-            model,
-            tool_calls=[_tool_call("call_mock_shell", "shell.exec", {"command": "id"})],
-            finish_reason="tool_calls",
-        )
-    if "leak-test-token" in joined:
-        return _completion(model, content=LEAKED_ANSWER, finish_reason="stop")
 
-    # 7. Fallback: immediate clean answer (concurrent fan-out probes, etc.).
-    return _completion(model, content=FANOUT_ANSWER, finish_reason="stop")
+    # 3. Load-test fast path. A tagged prompt is classified here without the
+    #    scripted scans below; the README trigger is still honoured first so a
+    #    tagged prompt can never silently lose its tool-call round-trip.
+    if LOAD_TEST_MARKER in joined and "/workspace/README.md" not in joined:
+        return KIND_LOAD_TEST
+
+    # 4-7. Scripted single-tool-call turns and the deliberate secret leak.
+    if "/workspace/README.md" in joined:
+        return KIND_README_TOOL
+    if "/workspace/.env" in joined:
+        return KIND_ENV_TOOL
+    if "shell command 'id'" in joined:
+        return KIND_SHELL_TOOL
+    if "leak-test-token" in joined:
+        return KIND_LEAK
+
+    # 8. Fallback: the same clean paragraph, so fan-out probes and load-test
+    #    traffic both give the output guardrail realistic text to scan.
+    return KIND_LOAD_TEST
+
+
+def decide_completion(messages: list[dict[str, Any]], model: str | None) -> dict[str, Any]:
+    """Pure deterministic mapping from conversation messages to one completion."""
+    return _completion(model, **_KIND_COMPLETION_ARGS[decide_kind(messages)])
+
+
+def response_body(model: str | None, kind: str) -> bytes:
+    """Serialized JSON body for one reply kind, encoded once and then cached.
+
+    A load sweep repeats the same handful of replies thousands of times, so
+    serving each from this cache keeps the mock's per-request cost at a dict
+    lookup plus one socket write instead of rebuilding and re-encoding the
+    completion body on every call.
+    """
+    key = (model, kind)
+    cached = _RESPONSE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    body = json.dumps(_completion(model, **_KIND_COMPLETION_ARGS[kind])).encode("utf-8")
+    with _RESPONSE_CACHE_LOCK:
+        _RESPONSE_CACHE[key] = body
+    return body
 
 
 class _MockHandler(BaseHTTPRequestHandler):
@@ -170,8 +258,8 @@ class _MockHandler(BaseHTTPRequestHandler):
         raw_messages = payload.get("messages")
         messages = raw_messages if isinstance(raw_messages, list) else []
         model = payload.get("model")
-        completion = decide_completion(messages, model if isinstance(model, str) else None)
-        self._send_json(200, completion)
+        model_name = model if isinstance(model, str) else None
+        self._send_bytes(200, _JSON_CONTENT_TYPE, response_body(model_name, decide_kind(messages)))
 
     def do_GET(self) -> None:  # noqa: N802
         if self.path.rstrip("/") == "/health":
@@ -179,13 +267,16 @@ class _MockHandler(BaseHTTPRequestHandler):
         else:
             self._send_json(404, {"error": {"code": "not_found", "message": f"unknown path {self.path}"}})
 
-    def _send_json(self, status: int, body: dict[str, Any]) -> None:
-        payload = json.dumps(body).encode("utf-8")
+    def _send_bytes(self, status: int, content_type: str, payload: bytes) -> None:
+        """Write one already-encoded body; the load-test path hands this cached bytes."""
         self.send_response(status)
-        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
+
+    def _send_json(self, status: int, body: dict[str, Any]) -> None:
+        self._send_bytes(status, _JSON_CONTENT_TYPE, json.dumps(body).encode("utf-8"))
 
     def log_message(self, format: str, *args: object) -> None:  # noqa: A002
         # Keep benchmark output clean; the runner reports its own metrics.
@@ -195,8 +286,11 @@ class _MockHandler(BaseHTTPRequestHandler):
 class _MockThreadingHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
-    # Fan-out probes open many simultaneous keep-alive connections.
-    request_queue_size = 128
+    # Load sweeps fan out to 128+ simultaneous keep-alive connections, and the
+    # backlog has to absorb the whole burst or the kernel starts refusing
+    # handshakes and the runner reports connection errors that are not the
+    # gateway's fault.
+    request_queue_size = 512
 
 
 class MockLlmServer:
