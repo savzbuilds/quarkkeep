@@ -3,6 +3,7 @@ package dev.quarkkeep.router;
 import dev.quarkkeep.api.ToolCallModels.ContentBlock;
 import dev.quarkkeep.api.ToolCallModels.ToolCallRequest;
 import dev.quarkkeep.api.ToolCallModels.ToolCallResultDto;
+import jakarta.annotation.PostConstruct;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import java.io.IOException;
@@ -11,15 +12,25 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import org.eclipse.microprofile.config.inject.ConfigProperty;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.ObjectMapper;
 
 /**
  * OpenAI-compatible HTTP client forwarding allowed tool calls to the configured model base URL.
+ *
+ * <p>Milestone 3c adds an optional multi-model alias router on top of the single upstream client:
+ * {@code quarkkeep.model.aliases} ({@code QUARKKEEP_MODEL_ALIASES}) carries comma-separated
+ * {@code alias=upstream_model} pairs, every advertised model id comes from
+ * {@link #listAdvertisedModels()}, and {@link #resolveModelId(String)} rewrites a requested alias
+ * onto its upstream target before the request leaves the gateway. With no aliases configured the
+ * client behaves exactly as it did before: every model id is forwarded verbatim and
+ * {@code GET /v1/models} advertises only {@code quarkkeep.model.name}.
  */
 @ApplicationScoped
 public class OpenAiModelClient {
@@ -33,12 +44,25 @@ public class OpenAiModelClient {
     @ConfigProperty(name = "quarkkeep.model.name", defaultValue = "local-default")
     String defaultModelName;
 
+    /** Optional routing table, e.g. {@code fast=LFM3-1.7B,reasoning=Qwen4-35B-A3B}. */
+    @ConfigProperty(name = "quarkkeep.model.aliases", defaultValue = "")
+    Optional<String> modelAliasesConfig;
+
     @Inject
     ObjectMapper objectMapper;
 
     private final HttpClient httpClient = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(2))
             .build();
+
+    /** Parsed once at startup so routing never re-parses the env value per request. */
+    private Map<String, String> modelAliases = Map.of();
+
+    @PostConstruct
+    void initModelAliases() {
+        this.modelAliases =
+                parseModelAliases(modelAliasesConfig == null ? null : modelAliasesConfig.orElse(""));
+    }
 
     public String getBaseUrl() {
         return baseUrl;
@@ -51,11 +75,73 @@ public class OpenAiModelClient {
         return defaultModelName;
     }
 
+    /** The configured alias routing table, keyed by advertised alias. */
+    public Map<String, String> getModelAliases() {
+        return modelAliases;
+    }
+
+    /**
+     * Every model id {@code GET /v1/models} should expose.
+     *
+     * <p>That is the default model plus every configured route alias, sorted by alias so the
+     * listing is deterministic. An alias equal to the default model is not advertised twice.
+     */
+    public List<String> listAdvertisedModels() {
+        List<String> advertised = new ArrayList<>();
+        advertised.add(defaultModelName);
+        modelAliases.keySet().stream()
+                .filter(alias -> !alias.equals(defaultModelName))
+                .sorted()
+                .forEach(advertised::add);
+        return List.copyOf(advertised);
+    }
+
+    /**
+     * Map a requested model id onto the upstream model id.
+     *
+     * <p>A blank request falls back to the default model; a request naming a configured alias is
+     * rewritten to its upstream target; anything else is forwarded verbatim so un-aliased model ids
+     * keep working unchanged.
+     */
     public String resolveModelId(String requestedModelId) {
         if (requestedModelId == null || requestedModelId.isBlank()) {
             return defaultModelName;
         }
-        return requestedModelId;
+        String aliased = modelAliases.get(requestedModelId);
+        return aliased != null ? aliased : requestedModelId;
+    }
+
+    /**
+     * Parse the {@code QUARKKEEP_MODEL_ALIASES} value into an alias map.
+     *
+     * <p>The wire format is comma-separated {@code alias=upstream_model} pairs, e.g.
+     * {@code 'fast=LFM3-1.7B,reasoning=Qwen4-35B-A3B'}. Empty entries and malformed pairs (no
+     * {@code =}, blank alias, or blank upstream) are ignored, and every token is trimmed, so a
+     * hand-edited env var with stray spaces or a trailing comma still routes exactly the pairs the
+     * operator meant.
+     */
+    public static Map<String, String> parseModelAliases(String raw) {
+        Map<String, String> aliases = new LinkedHashMap<>();
+        if (raw == null || raw.isEmpty()) {
+            return aliases;
+        }
+        for (String entry : raw.split(",")) {
+            String trimmed = entry.strip();
+            if (trimmed.isEmpty()) {
+                continue;
+            }
+            int separator = trimmed.indexOf('=');
+            if (separator < 0) {
+                continue;
+            }
+            String alias = trimmed.substring(0, separator).strip();
+            String upstream = trimmed.substring(separator + 1).strip();
+            if (alias.isEmpty() || upstream.isEmpty()) {
+                continue;
+            }
+            aliases.put(alias, upstream);
+        }
+        return aliases;
     }
 
     /**

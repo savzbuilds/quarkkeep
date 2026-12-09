@@ -9,6 +9,7 @@ import dev.quarkkeep.audit.ApprovalRepository.ApprovalConflictException;
 import dev.quarkkeep.audit.ApprovalRepository.ApprovalNotFoundException;
 import dev.quarkkeep.audit.AuditRecord;
 import dev.quarkkeep.audit.AuditRepository;
+import dev.quarkkeep.mcp.SandboxToolExecutor;
 import io.smallrye.common.annotation.RunOnVirtualThread;
 import jakarta.inject.Inject;
 import jakarta.ws.rs.Consumes;
@@ -25,6 +26,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import org.jboss.logging.Logger;
 import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.ObjectMapper;
 
@@ -46,11 +48,20 @@ import tools.jackson.databind.ObjectMapper;
  * taken. The decision row is keyed {@code approval-<approval_id>} to keep it distinct from the
  * original interception row for the same {@code call_id}: auditing a review must never overwrite
  * the decision that caused it.
+ *
+ * <p>Since Milestone 3c an <em>approved</em> {@code fs.*} ticket is also executed inside the
+ * sandbox configured through {@code quarkkeep.workspace.dir}, right after the decision is durable,
+ * so an approved {@code fs.write_file} genuinely lands on disk. That execution is best-effort and
+ * invisible on the wire: the response stays the untouched {@code ApprovalDto} shape of
+ * contracts/approvals.schema.yaml, and an executor failure can never turn a committed decision into
+ * a 500.
  */
 @Path("/v1/approvals")
 @Consumes(MediaType.APPLICATION_JSON)
 @Produces(MediaType.APPLICATION_JSON)
 public class ApprovalResource {
+
+    private static final Logger LOGGER = Logger.getLogger(ApprovalResource.class);
 
     static final String APPROVAL_NOT_FOUND_CODE = "approval_not_found";
     static final String APPROVAL_ALREADY_DECIDED_CODE = "approval_already_decided";
@@ -67,6 +78,13 @@ public class ApprovalResource {
     static final String DECISION_ACTION_APPROVED = "approved_by_operator";
     static final String DECISION_ACTION_REJECTED = "rejected_by_operator";
 
+    /**
+     * The only tools an approved ticket is executed for: the ones the sandbox executor implements.
+     * Anything else stays a pure decision record.
+     */
+    private static final Set<String> SANDBOX_EXECUTABLE_TOOLS =
+            Set.of("fs.write_file", "fs.read_file");
+
     private static final Set<String> VALID_STATUSES = Set.of(
             ApprovalRepository.STATUS_PENDING,
             ApprovalRepository.STATUS_APPROVED,
@@ -81,6 +99,9 @@ public class ApprovalResource {
 
     @Inject
     AuditRepository auditRepository;
+
+    @Inject
+    SandboxToolExecutor sandboxToolExecutor;
 
     @Inject
     ObjectMapper objectMapper;
@@ -153,7 +174,38 @@ public class ApprovalResource {
         auditRepository.record(decisionAuditRow(
                 record, auditAction, body.reviewer(), body.reason(), durationMs));
 
+        if (ApprovalRepository.STATUS_APPROVED.equals(status)) {
+            // The approval is now durable, so the approved fs.* call is executed inside the
+            // sandbox right after: with quarkkeep.workspace.dir set, an approved fs.write_file
+            // genuinely lands on disk. The response stays the untouched ApprovalDto schema
+            // (contracts/approvals.schema.yaml), and an executor failure can never turn a
+            // committed decision into a 500.
+            executeApprovedTool(record);
+        }
+
         return Response.ok(toDto(record)).build();
+    }
+
+    /**
+     * Best-effort sandbox execution of one approved {@code fs.*} ticket.
+     *
+     * <p>Runs only when a workspace is configured and the tool is on the sandbox allow-list, so
+     * this is safe (and cheap) whether or not {@code QUARKKEEP_WORKSPACE_DIR} was set.
+     */
+    private void executeApprovedTool(ApprovalRecord record) {
+        if (!SANDBOX_EXECUTABLE_TOOLS.contains(record.toolName()) || !sandboxToolExecutor.isConfigured()) {
+            return;
+        }
+        try {
+            sandboxToolExecutor.executeTool(record.toolName(), decodeArguments(record.argumentsJson()));
+        } catch (RuntimeException e) {
+            // A sandbox failure must never lose the decision the operator just committed.
+            LOGGER.warnf(
+                    "Sandbox execution failed for approved ticket %s (%s): %s",
+                    record.approvalId(),
+                    record.toolName(),
+                    e.getMessage());
+        }
     }
 
     /**

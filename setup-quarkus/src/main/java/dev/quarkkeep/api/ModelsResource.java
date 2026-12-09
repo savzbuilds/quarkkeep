@@ -12,6 +12,11 @@ import java.util.List;
 /**
  * OpenAI-compatible model listing implementing GET /v1/models from
  * contracts/openai-endpoint.openapi.yaml.
+ *
+ * <p>Since Milestone 3c the listing is the full routing table: the configured default model plus
+ * every {@code quarkkeep.model.aliases} key, so a client can discover the aliases it may request
+ * without out-of-band configuration. With no aliases configured the response is byte-identical to
+ * the single-entry listing it was before.
  */
 @Path("/v1/models")
 @Produces(MediaType.APPLICATION_JSON)
@@ -23,7 +28,10 @@ public class ModelsResource {
     @GET
     @RunOnVirtualThread
     public ModelListResponse listModels() {
-        return new ModelListResponse("list", List.of(new ModelEntry(modelClient.getDefaultModelName(), "model")));
+        List<ModelEntry> data = modelClient.listAdvertisedModels().stream()
+                .map(modelId -> new ModelEntry(modelId, "model"))
+                .toList();
+        return new ModelListResponse("list", data);
     }
 
     public record ModelListResponse(String object, List<ModelEntry> data) {
