@@ -21,6 +21,31 @@ UPSTREAM_MAX_CONNECTIONS = 100
 UPSTREAM_MAX_KEEPALIVE_CONNECTIONS = 64
 
 
+def parse_model_aliases(raw: str | None) -> dict[str, str]:
+    """Parse the ``QUARKKEEP_MODEL_ALIASES`` env value into an alias map.
+
+    The wire format is comma-separated ``alias=upstream_model`` pairs, e.g.
+    ``'fast=LFM3-1.7B,reasoning=Qwen4-35B-A3B'``. Empty entries and malformed
+    pairs (no ``=``, blank alias, or blank upstream) are ignored, and every
+    token is trimmed, so a hand-edited env var with stray spaces or a trailing
+    comma still routes exactly the pairs the operator meant.
+    """
+    aliases: dict[str, str] = {}
+    if not raw:
+        return aliases
+    for entry in raw.split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        alias, separator, upstream = entry.partition("=")
+        alias = alias.strip()
+        upstream = upstream.strip()
+        if not separator or not alias or not upstream:
+            continue
+        aliases[alias] = upstream
+    return aliases
+
+
 class UpstreamError(RuntimeError):
     """Raised when the OpenAI-compatible upstream fails or is unreachable.
 
@@ -59,10 +84,14 @@ class OpenAiModelClient:
         api_key: str = "local-llama-cpp",
         default_model_name: str = "local-default",
         timeout: httpx.Timeout | None = None,
+        model_aliases: dict[str, str] | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.default_model_name = default_model_name
+        # Copy so a later mutation of the caller's dict cannot rewrite routing
+        # behind the client's back.
+        self.model_aliases: dict[str, str] = dict(model_aliases) if model_aliases else {}
         self._timeout = UPSTREAM_TIMEOUT if timeout is None else timeout
         self._client: httpx.AsyncClient | None = None
         self._client_loop: asyncio.AbstractEventLoop | None = None
@@ -70,6 +99,19 @@ class OpenAiModelClient:
     def get_default_model_name(self) -> str:
         """Model id advertised by ``GET /v1/models`` when no model is requested."""
         return self.default_model_name
+
+    def list_advertised_models(self) -> list[str]:
+        """Every model id ``GET /v1/models`` should expose.
+
+        That is the default model plus every configured route alias, sorted by
+        alias so the listing is deterministic. An alias equal to the default
+        model is not advertised twice.
+        """
+        advertised = [self.default_model_name]
+        advertised.extend(
+            sorted(alias for alias in self.model_aliases if alias != self.default_model_name)
+        )
+        return advertised
 
     @property
     def pooled_client(self) -> httpx.AsyncClient | None:
@@ -106,8 +148,17 @@ class OpenAiModelClient:
             await client.aclose()
 
     def resolve_model_id(self, requested_model_id: str | None) -> str:
+        """Map a requested model id onto the upstream model id.
+
+        A blank request falls back to the default model; a request naming a
+        configured alias is rewritten to its upstream target; anything else is
+        forwarded verbatim so un-aliased model ids keep working unchanged.
+        """
         if requested_model_id is None or not requested_model_id.strip():
             return self.default_model_name
+        aliased = self.model_aliases.get(requested_model_id)
+        if aliased is not None:
+            return aliased
         return requested_model_id
 
     async def create_chat_completion(self, payload: dict[str, Any]) -> dict[str, Any]:

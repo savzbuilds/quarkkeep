@@ -11,6 +11,7 @@ import dev.quarkkeep.audit.AuditRecord;
 import dev.quarkkeep.audit.AuditRepository;
 import dev.quarkkeep.guardrails.GuardrailModels.GuardrailDecision;
 import dev.quarkkeep.guardrails.GuardrailService;
+import dev.quarkkeep.mcp.SandboxToolExecutor;
 import dev.quarkkeep.policy.PolicyAction;
 import dev.quarkkeep.policy.PolicyModels.PolicyDecision;
 import dev.quarkkeep.policy.PolicyService;
@@ -50,6 +51,12 @@ import tools.jackson.databind.node.MissingNode;
  *       {@code require_approval} into a synthetic {@code pending_approval} message carrying the
  *       id of the durable {@code tool_approvals} ticket, so the model learns the call was refused
  *       or held instead of retrying it forever.</li>
+ *   <li><b>Sandboxed execution.</b> An {@code allow} is executed by {@link SandboxToolExecutor},
+ *       whose only reach is {@code quarkkeep.workspace.dir}. With no workspace configured the
+ *       executor returns the deterministic stub this loop always produced; with one configured an
+ *       allowed {@code fs.*} call touches the real filesystem and the audit row mirrors what
+ *       actually happened, so a policy-allowed call the sandbox refused records
+ *       {@code execution_status} {@code error}.</li>
  *   <li><b>Bounded output guard.</b> Guardrail failures retry with corrective feedback at most
  *       {@code policy.max_retries} times, and the final failure returns a safe placeholder.
  *       Blocked model output is never echoed to the client.</li>
@@ -89,6 +96,13 @@ public class ChatOrchestrator {
 
     @Inject
     OpenAiModelClient modelClient;
+
+    /**
+     * Sandboxed {@code fs.*} executor. Unconfigured, it is the deterministic stub this loop
+     * produced before Milestone 3c.
+     */
+    @Inject
+    SandboxToolExecutor sandboxToolExecutor;
 
     @Inject
     ObjectMapper objectMapper;
@@ -260,11 +274,16 @@ public class ChatOrchestrator {
         Map<String, Object> toolPayload;
         String executionStatus;
         if (PolicyAction.ALLOW.wireValue().equals(decisionAction)) {
-            executionStatus = EXECUTION_OK;
-            toolPayload = new LinkedHashMap<>();
-            toolPayload.put("status", EXECUTION_OK);
-            toolPayload.put("tool", toolName);
-            toolPayload.put("arguments", arguments);
+            // The sandbox runs inline on this (virtual) thread, exactly like the SQLite
+            // repositories. It returns the deterministic stub when no workspace is configured, and
+            // an error envelope (e.g. path_traversal_denied) when it refuses the call.
+            toolPayload = sandboxToolExecutor.executeTool(toolName, arguments);
+            // The audit row mirrors what actually happened: a policy-allowed call the sandbox
+            // refused still records execution_status "error".
+            Object payloadStatus = toolPayload.get("status");
+            executionStatus = payloadStatus instanceof String status && !status.isEmpty()
+                    ? status
+                    : EXECUTION_OK;
         } else if (PolicyAction.REQUIRE_APPROVAL.wireValue().equals(decisionAction)) {
             executionStatus = EXECUTION_PENDING_APPROVAL;
             counters.toolCallsDenied++;

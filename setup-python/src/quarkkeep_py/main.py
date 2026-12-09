@@ -7,6 +7,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 import json
+import logging
 import os
 from pathlib import Path
 import time
@@ -36,7 +37,11 @@ from quarkkeep_py.api.models import (
     ToolCallResponse,
     ToolCallResultModel,
 )
-from quarkkeep_py.api.router_client import OpenAiModelClient, UpstreamError
+from quarkkeep_py.api.router_client import (
+    OpenAiModelClient,
+    UpstreamError,
+    parse_model_aliases,
+)
 from quarkkeep_py.audit.approvals import (
     STATUS_APPROVED,
     STATUS_REJECTED,
@@ -50,10 +55,18 @@ from quarkkeep_py.audit.approvals import (
 )
 from quarkkeep_py.audit.repository import AuditRecord, AuditRepository
 from quarkkeep_py.guardrails.engine import GuardrailEngine
+from quarkkeep_py.mcp_server import SandboxToolExecutor
 from quarkkeep_py.policy.engine import PolicyEngine
+
+logger = logging.getLogger(__name__)
 
 APPROVAL_NOT_FOUND_CODE = "approval_not_found"
 APPROVAL_ALREADY_DECIDED_CODE = "approval_already_decided"
+
+# Tools the gateway executes inside the sandbox once an operator approves them.
+# Keeping this explicit means a future require_approval tool is never run on
+# disk before someone has decided that it is safe to sandbox.
+SANDBOX_EXECUTABLE_TOOLS = frozenset({"fs.write_file", "fs.read_file"})
 
 # Sentinel fields for the operator-decision audit row. ``tool_approvals`` does not
 # persist a model id or a turn index, so the decision row records documented
@@ -93,6 +106,11 @@ def create_app(
     )
     api_key = os.environ.get("QUARKKEEP_MODEL_API_KEY", "local-llama-cpp")
     default_model = os.environ.get("QUARKKEEP_MODEL_NAME", "local-default")
+    # Optional multi-model routing table: 'fast=LFM3-1.7B,reasoning=Qwen4-35B-A3B'.
+    resolved_model_aliases = parse_model_aliases(os.environ.get("QUARKKEEP_MODEL_ALIASES", ""))
+    # Optional sandbox root for fs.* tool execution; blank keeps the gateway on
+    # the deterministic stub so existing tests and benchmarks are untouched.
+    resolved_workspace_dir = os.environ.get("QUARKKEEP_WORKSPACE_DIR", "")
 
     policy_engine = PolicyEngine.from_file(resolved_policy_path)
     guardrail_engine = GuardrailEngine.from_file(resolved_guardrails_path)
@@ -102,7 +120,9 @@ def create_app(
         base_url=resolved_model_base_url,
         api_key=api_key,
         default_model_name=default_model,
+        model_aliases=resolved_model_aliases,
     )
+    sandbox_tool_executor = SandboxToolExecutor(workspace_dir=resolved_workspace_dir)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -123,6 +143,7 @@ def create_app(
         audit_repo=audit_repo,
         approval_repo=approval_repo,
         model_client=model_client,
+        tool_executor=sandbox_tool_executor,
     )
 
     gateway.state.policy_engine = policy_engine
@@ -131,6 +152,7 @@ def create_app(
     gateway.state.approval_repo = approval_repo
     gateway.state.model_client = model_client
     gateway.state.chat_orchestrator = chat_orchestrator
+    gateway.state.sandbox_tool_executor = sandbox_tool_executor
 
     @gateway.exception_handler(InputGuardrailBlockedError)
     async def input_guardrail_blocked(
@@ -167,7 +189,10 @@ def create_app(
 
     @gateway.get("/v1/models", response_model=ModelListResponse)
     async def list_models() -> ModelListResponse:
-        return ModelListResponse(data=[ModelObject(id=model_client.get_default_model_name())])
+        """Advertise the default model plus every configured route alias."""
+        return ModelListResponse(
+            data=[ModelObject(id=model_id) for model_id in model_client.list_advertised_models()]
+        )
 
     @gateway.post("/v1/chat/completions", response_model=ChatCompletionResponse)
     async def create_chat_completion(
@@ -376,9 +401,45 @@ def create_app(
             duration_ms=duration_ms,
         )
         await asyncio.to_thread(audit_repo.record, audit_row)
+
+        if status == STATUS_APPROVED:
+            # The approval is now durable, so the approved fs.* call is executed
+            # inside the sandbox right after: with QUARKKEEP_WORKSPACE_DIR set,
+            # an approved fs.write_file genuinely lands on disk. The response
+            # stays the untouched ApprovalRecord schema (contracts/approvals.
+            # schema.yaml), and an executor failure can never turn a committed
+            # decision into a 500.
+            await _execute_approved_tool(record, sandbox_tool_executor)
+
         return JSONResponse(status_code=200, content=_to_approval_model(record).model_dump())
 
     return gateway
+
+
+async def _execute_approved_tool(
+    record: ApprovalRecord,
+    sandbox_tool_executor: SandboxToolExecutor,
+) -> None:
+    """Best-effort sandbox execution of one approved ``fs.*`` ticket.
+
+    Runs only for tools on the sandbox allow-list; an unconfigured executor is
+    a no-op stub, so this is safe (and cheap) whether or not
+    ``QUARKKEEP_WORKSPACE_DIR`` was set.
+    """
+    if record.tool_name not in SANDBOX_EXECUTABLE_TOOLS:
+        return
+    try:
+        await asyncio.to_thread(
+            sandbox_tool_executor.execute_tool,
+            record.tool_name,
+            decode_arguments(record.arguments_json),
+        )
+    except Exception:  # noqa: BLE001 - a sandbox failure must not lose the decision
+        logger.exception(
+            "Sandbox execution failed for approved ticket %s (%s)",
+            record.approval_id,
+            record.tool_name,
+        )
 
 
 def _to_approval_model(record: ApprovalRecord) -> ApprovalRecordModel:

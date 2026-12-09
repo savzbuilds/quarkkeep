@@ -94,6 +94,7 @@ class ChatOrchestrator:
         model_client: Any,
         max_tool_turns: int = DEFAULT_MAX_TOOL_TURNS,
         max_retries: int | None = None,
+        tool_executor: Any | None = None,
     ) -> None:
         self._guardrail_engine = guardrail_engine
         self._policy_engine = policy_engine
@@ -102,6 +103,10 @@ class ChatOrchestrator:
         self._model_client = model_client
         self._max_tool_turns = max_tool_turns
         self._max_retries_override = max_retries
+        # Optional sandboxed executor (quarkkeep_py.mcp_server.SandboxToolExecutor).
+        # When absent, or when it has no workspace configured, allowed tool calls
+        # keep producing the deterministic stub result exactly as before.
+        self._tool_executor = tool_executor
 
     @property
     def max_tool_turns(self) -> int:
@@ -268,12 +273,29 @@ class ChatOrchestrator:
         duration_ms = round((time.perf_counter() - start) * 1000.0, 3)
 
         if decision_action == "allow":
-            execution_status = EXECUTION_OK
-            tool_payload: dict[str, Any] = {
-                "status": EXECUTION_OK,
-                "tool": tool_name,
-                "arguments": arguments,
-            }
+            if self._tool_executor is not None:
+                # Filesystem I/O is blocking, so the sandbox runs off-loop just
+                # like the SQLite repositories. The executor returns the
+                # deterministic stub when no workspace is configured, and an
+                # error envelope (e.g. path_traversal_denied) when the sandbox
+                # refuses the call.
+                tool_payload = await asyncio.to_thread(
+                    self._tool_executor.execute_tool, tool_name, arguments
+                )
+            else:
+                tool_payload = {
+                    "status": EXECUTION_OK,
+                    "tool": tool_name,
+                    "arguments": arguments,
+                }
+            # The audit row mirrors what actually happened: a policy-allowed
+            # call the sandbox refused still records execution_status "error".
+            payload_status = tool_payload.get("status")
+            execution_status = (
+                payload_status
+                if isinstance(payload_status, str) and payload_status
+                else EXECUTION_OK
+            )
         elif decision_action == "require_approval":
             execution_status = EXECUTION_PENDING_APPROVAL
             counters.tool_calls_denied += 1
