@@ -86,6 +86,42 @@ Point the whole stack at a different upstream model backend:
 QUARKKEEP_MODEL_BASE_URL=http://host.docker.internal:18080/v1 docker compose up -d
 ```
 
+### Native image (`quarkus-native`, `--profile native`)
+
+The `quarkkeep-quarkus-native` service compiles the same gateway to a single
+GraalVM / Mandrel 25 native executable instead of a fast-jar, so it boots in
+milliseconds and idles at a fraction of the JVM's resident memory. It lives
+behind the `native` Compose profile, so a plain `docker compose up` still runs
+only the two baseline gateways above.
+
+| Property | `quarkkeep-quarkus-native` |
+| --- | --- |
+| Build stage | `quay.io/quarkus/ubi9-quarkus-mandrel-builder-image:jdk-25` (Mandrel 25) |
+| Runtime image | `registry.access.redhat.com/ubi9/ubi-minimal` (glibc 2.34, matches the builder) |
+| Artifact | Single native executable at `/app/quarkkeep-runner` |
+| Host port | `8083` (override with `QUARKKEEP_QUARKUS_NATIVE_PORT`) |
+| Profile | `native` |
+
+Build and run it on its own:
+
+```console
+docker compose --profile native build quarkkeep-quarkus-native
+docker compose --profile native up -d quarkkeep-quarkus-native
+curl -s http://127.0.0.1:8083/health    # "stack":"quarkus-native"
+```
+
+Or build the image directly, without Compose:
+
+```console
+docker build -f setup-quarkus/Dockerfile.native \
+  -t quarkkeep/quarkus-native-gateway:local setup-quarkus
+```
+
+Like the fast-jar image, it bakes `quarkus.otel.enabled=false` at build time and
+reads the same read-only `/app/contracts` mount and dedicated `/data` SQLite WAL
+audit volume, so policy edits and audit rows behave identically across all three
+benchmark targets.
+
 ### Policy parity against both containers
 
 ```console

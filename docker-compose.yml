@@ -85,6 +85,34 @@ services:
       retries: 12
       start_period: 10s
 
+  # Native-image build of the same Quarkus gateway: one Mandrel 25 GraalVM
+  # native executable instead of a fast-jar, so it boots in milliseconds and
+  # idles well under the JVM's footprint. Kept behind the `native` profile so a
+  # plain `docker compose up` still runs only the two baseline gateways.
+  quarkkeep-quarkus-native:
+    <<: *quarkkeep-gateway
+    build:
+      context: ./setup-quarkus
+      dockerfile: Dockerfile.native
+    image: quarkkeep/quarkus-native-gateway:local
+    ports:
+      - "${QUARKKEEP_QUARKUS_NATIVE_PORT:-8083}:8080"
+    volumes:
+      - ./contracts:/app/contracts:ro
+      - quarkkeep-quarkus-native-data:/data
+    profiles: ["native"]
+    # ubi-minimal ships bash, so the same zero-dependency /dev/tcp probe works.
+    healthcheck:
+      test:
+        - CMD
+        - bash
+        - -c
+        - "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /health HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q ' 200 ' <&3"
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
+
   # Optional deterministic mock LLM on the same Docker network so containerized
   # benchmarks run cleanly without host-firewall rules blocking bridge traffic:
   #   QUARKKEEP_MODEL_BASE_URL=http://mock-llm:18080/v1 docker compose --profile bench up -d
@@ -99,3 +127,4 @@ services:
 volumes:
   quarkkeep-quarkus-data:
   quarkkeep-python-data:
+  quarkkeep-quarkus-native-data:
