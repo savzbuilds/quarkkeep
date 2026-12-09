@@ -66,3 +66,6 @@ Same card language as charts:
 
 benchmarks/make_charts.py in the x-content-engine repo holds the working matplotlib
 implementation of this standard. Match it exactly when generating charts.
+## Animated visuals
+
+For animated or looping visuals use the dynamic-diagram skill, which extends this standard with the motion grammar (step states, captions, progress bar, packet movement).
