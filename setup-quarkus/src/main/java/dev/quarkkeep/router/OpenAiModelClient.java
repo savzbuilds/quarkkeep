@@ -44,6 +44,13 @@ public class OpenAiModelClient {
         return baseUrl;
     }
 
+    /**
+     * Model id advertised by {@code GET /v1/models} when no model is requested.
+     */
+    public String getDefaultModelName() {
+        return defaultModelName;
+    }
+
     public String resolveModelId(String requestedModelId) {
         if (requestedModelId == null || requestedModelId.isBlank()) {
             return defaultModelName;
