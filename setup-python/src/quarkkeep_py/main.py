@@ -24,11 +24,13 @@ from quarkkeep_py.api.models import (
 )
 from quarkkeep_py.api.router_client import OpenAiModelClient
 from quarkkeep_py.audit.repository import AuditRecord, AuditRepository
+from quarkkeep_py.guardrails.engine import GuardrailEngine
 from quarkkeep_py.policy.engine import PolicyEngine
 
 
 def create_app(
     policy_path: Path | str | None = None,
+    guardrails_path: Path | str | None = None,
     audit_db_path: Path | str | None = None,
     model_base_url: str | None = None,
 ) -> FastAPI:
@@ -36,6 +38,11 @@ def create_app(
         policy_path
         if policy_path is not None
         else os.environ.get("QUARKKEEP_POLICY_PATH", "../contracts/default-policy.yaml")
+    )
+    resolved_guardrails_path = Path(
+        guardrails_path
+        if guardrails_path is not None
+        else os.environ.get("QUARKKEEP_GUARDRAILS_PATH", "../contracts/guardrails.yaml")
     )
     resolved_audit_db = (
         str(audit_db_path)
@@ -51,6 +58,7 @@ def create_app(
     default_model = os.environ.get("QUARKKEEP_MODEL_NAME", "local-default")
 
     policy_engine = PolicyEngine.from_file(resolved_policy_path)
+    guardrail_engine = GuardrailEngine.from_file(resolved_guardrails_path)
     audit_repo = AuditRepository(resolved_audit_db)
     model_client = OpenAiModelClient(
         base_url=resolved_model_base_url,
@@ -72,6 +80,7 @@ def create_app(
         lifespan=lifespan,
     )
     gateway.state.policy_engine = policy_engine
+    gateway.state.guardrail_engine = guardrail_engine
     gateway.state.audit_repo = audit_repo
     gateway.state.model_client = model_client
 
