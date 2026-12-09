@@ -1,0 +1,21 @@
+# Stale local build output; the builder stage compiles from source.
+target/
+
+# Bytecode and IDE/editor noise
+**/*.class
+.idea/
+.vscode/
+*.iml
+
+# Local SQLite audit logs
+*.db
+*.db-wal
+*.db-shm
+
+# Container metadata
+Dockerfile
+.dockerignore
+docker-compose*.yml
+
+# VCS
+.git/
