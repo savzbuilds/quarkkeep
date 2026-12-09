@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class HealthResponse(BaseModel):
@@ -58,6 +58,9 @@ class ToolCallResultModel(BaseModel):
     content: list[ContentBlock] = Field(default_factory=list)
     error_code: str | None = None
     duration_ms: float = Field(ge=0.0)
+    # Optional on purpose: only `pending_approval` populates it, so clients written
+    # against the pre-approval contract keep decoding this model unchanged.
+    approval_id: str | None = None
 
 
 class ToolCallResponse(BaseModel):
@@ -65,6 +68,54 @@ class ToolCallResponse(BaseModel):
     policy_sha256: str
     decision: PolicyDecisionModel
     result: ToolCallResultModel
+
+
+class ApprovalRecordModel(BaseModel):
+    """One ``tool_approvals`` row as served by the ``/v1/approvals`` surface.
+
+    ``arguments`` is the stored ``arguments_json`` decoded back into an object so
+    REST clients never have to re-parse a JSON string nested in JSON.
+    """
+
+    approval_id: str
+    call_id: str
+    trace_id: str
+    session_id: str
+    tool_name: str
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    matched_rule_id: str
+    reason: str | None = None
+    status: Literal["pending", "approved", "rejected"]
+    reviewer: str | None = None
+    review_reason: str | None = None
+    created_at_utc: str
+    reviewed_at_utc: str | None = None
+
+
+class ApprovalListResponse(BaseModel):
+    """``GET /v1/approvals`` envelope from contracts/approvals.schema.yaml."""
+
+    object: Literal["list"] = "list"
+    data: list[ApprovalRecordModel]
+
+
+class ApprovalDecisionRequest(BaseModel):
+    """Body of ``POST /v1/approvals/{approval_id}/approve`` and ``.../reject``."""
+
+    reviewer: str = Field(min_length=1)
+    reason: str | None = None
+
+    @field_validator("reviewer")
+    @classmethod
+    def reviewer_must_not_be_blank(cls, value: str) -> str:
+        """Reject a whitespace-only identity rather than auditing an empty operator.
+
+        The value is stored verbatim once it passes, so trimming here would rewrite
+        history; only the blank case is refused.
+        """
+        if not value.strip():
+            raise ValueError("reviewer must not be blank")
+        return value
 
 
 class ChatMessage(BaseModel):

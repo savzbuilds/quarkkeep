@@ -21,6 +21,7 @@ from pathlib import Path
 import sqlite3
 import threading
 from typing import Any
+import uuid
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -499,7 +500,13 @@ def test_multi_turn_tool_calls_are_policy_gated_and_audited(tmp_path: Path) -> N
         mock.stop()
 
 
-def test_require_approval_tool_call_is_denied_and_recorded(tmp_path: Path) -> None:
+def test_require_approval_tool_call_raises_a_ticket_and_is_recorded(tmp_path: Path) -> None:
+    """``require_approval`` hands the model a ticket id, not a hard denial.
+
+    The full operator round trip (list, approve, reject, 409, 404) lives in
+    ``test_approvals_e2e.py``; this test pins the loop-side half of the contract in
+    contracts/approvals.schema.yaml.
+    """
     approval_call = _tool_call("call_write", "fs.write_file", {"path": "/workspace/notes.md"})
     mock = _MockLlm(
         [
@@ -517,6 +524,7 @@ def test_require_approval_tool_call_is_denied_and_recorded(tmp_path: Path) -> No
                     "messages": [{"role": "user", "content": "Write the summary to /workspace/notes.md."}],
                 },
             )
+            listed = client.get("/v1/approvals", params={"status": "pending"})
 
         assert resp.status_code == 200, resp.text
         body = resp.json()
@@ -531,8 +539,22 @@ def test_require_approval_tool_call_is_denied_and_recorded(tmp_path: Path) -> No
         assert rows[0]["execution_status"] == "pending_approval"
 
         tool_message = json.loads(mock.requests[1]["messages"][-1]["content"])
-        assert tool_message["status"] == "denied"
-        assert tool_message["error_code"] == "policy_denied"
+        assert tool_message["status"] == "pending_approval"
+        assert tool_message["error_code"] == "approval_required"
+        assert tool_message["reason"] == "File mutations require operator approval."
+        approval_id = tool_message["approval_id"]
+        uuid.UUID(approval_id)  # raises unless the ticket id is a UUID
+
+        assert listed.status_code == 200, listed.text
+        tickets = listed.json()["data"]
+        assert [ticket["approval_id"] for ticket in tickets] == [approval_id]
+        assert tickets[0]["status"] == "pending"
+        assert tickets[0]["call_id"] == "call_write"
+        assert tickets[0]["tool_name"] == "fs.write_file"
+        assert tickets[0]["arguments"] == {"path": "/workspace/notes.md"}
+        assert tickets[0]["matched_rule_id"] == "approve-workspace-write"
+        assert tickets[0]["reviewer"] is None
+        assert tickets[0]["reviewed_at_utc"] is None
     finally:
         mock.stop()
 

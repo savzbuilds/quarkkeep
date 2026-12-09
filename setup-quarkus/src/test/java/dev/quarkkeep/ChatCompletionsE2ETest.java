@@ -3,7 +3,9 @@ package dev.quarkkeep;
 import static io.restassured.RestAssured.given;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.sun.net.httpserver.HttpServer;
@@ -28,6 +30,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.eclipse.microprofile.config.ConfigProvider;
@@ -62,6 +65,7 @@ class ChatCompletionsE2ETest {
 
     private static final String MOCK_MODEL = "local-default";
     private static final String CHAT_ENDPOINT = "/v1/chat/completions";
+    private static final String APPROVALS_ENDPOINT = "/v1/approvals";
 
     /** Matches output.secret_patterns -&gt; openai-api-key ("sk-[A-Za-z0-9]{20,}"). */
     private static final String LEAKED_SECRET = "sk-Qu4rkKeepTestLeak00abcdef";
@@ -332,8 +336,15 @@ class ChatCompletionsE2ETest {
         assertEquals(1, deniedRow.get("turn_index"));
     }
 
+    /**
+     * {@code require_approval} hands the model a ticket id, not a hard denial.
+     *
+     * <p>The full operator round trip (list, approve, reject, 409, 404) lives in
+     * {@code ApprovalsE2ETest}; this test pins the loop-side half of the contract in
+     * contracts/approvals.schema.yaml.
+     */
     @Test
-    void requireApprovalToolCallIsDeniedAndRecorded() throws SQLException {
+    void requireApprovalToolCallRaisesATicketAndIsRecorded() throws SQLException {
         JsonNode approvalCall = toolCall("call_write", "fs.write_file", Map.of("path", "/workspace/notes.md"));
         ScriptedMockOpenAi.reset(List.of(
                 assistantCompletion(null, List.of(approvalCall)),
@@ -350,6 +361,7 @@ class ChatCompletionsE2ETest {
         assertEquals(1, response.jsonPath().getInt("quarkkeep_audit.tool_calls_evaluated"));
         assertEquals(1, response.jsonPath().getInt("quarkkeep_audit.tool_calls_denied"));
 
+        // The interception audit row is unchanged by the ticket it raised.
         List<Map<String, Object>> rows = auditRowsForTrace(
                 response.jsonPath().getString("quarkkeep_audit.trace_id"));
         assertEquals(1, rows.size());
@@ -359,8 +371,35 @@ class ChatCompletionsE2ETest {
 
         JsonNode secondTurn = ScriptedMockOpenAi.requests().get(1).path("messages");
         JsonNode toolMessage = readJson(secondTurn.get(secondTurn.size() - 1).path("content").asString());
-        assertEquals("denied", toolMessage.path("status").asString());
-        assertEquals("policy_denied", toolMessage.path("error_code").asString());
+        assertEquals("pending_approval", toolMessage.path("status").asString());
+        assertEquals("approval_required", toolMessage.path("error_code").asString());
+        assertEquals("File mutations require operator approval.", toolMessage.path("reason").asString());
+        String approvalId = toolMessage.path("approval_id").asString();
+        assertDoesNotThrow(() -> UUID.fromString(approvalId), "Ticket ids are UUIDs: " + approvalId);
+
+        // The ticket is durable and pending, linked to this request's trace.
+        Response listed = given()
+                .when()
+                .queryParam("status", "pending")
+                .get(APPROVALS_ENDPOINT)
+                .then()
+                .extract()
+                .response();
+        assertEquals(200, listed.statusCode(), listed.asString());
+        assertTrue(
+                listed.jsonPath().getList("data.approval_id").contains(approvalId),
+                "The raised ticket must be listed as pending: " + listed.asString());
+
+        int index = listed.jsonPath().getList("data.approval_id").indexOf(approvalId);
+        assertEquals("call_write", listed.jsonPath().getList("data.call_id").get(index));
+        assertEquals("fs.write_file", listed.jsonPath().getList("data.tool_name").get(index));
+        assertEquals("approve-workspace-write",
+                listed.jsonPath().getList("data.matched_rule_id").get(index));
+        assertEquals("pending", listed.jsonPath().getList("data.status").get(index));
+        assertEquals(response.jsonPath().getString("quarkkeep_audit.trace_id"),
+                listed.jsonPath().getList("data.trace_id").get(index));
+        assertNull(listed.jsonPath().getList("data.reviewer").get(index));
+        assertNull(listed.jsonPath().getList("data.reviewed_at_utc").get(index));
     }
 
     @Test

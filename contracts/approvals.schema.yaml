@@ -1,0 +1,271 @@
+# QuarkKeep Shared Human-in-the-Loop Approval Contract (v1)
+# Both setup-quarkus and setup-python implement this contract against the same
+# SQLite database file that already holds tool_audit_log, so an operator review
+# performed through either stack is visible to both.
+schema_version: "1.0"
+title: QuarkKeep Tool Approval Ticket
+description: >
+  Persistent approval ticket raised whenever the policy engine returns
+  `require_approval` for a model-proposed tool call. The ticket is the durable
+  hand-off between the gateway (which refuses to execute the call) and the
+  operator (who decides), and it is keyed independently of `call_id` so one
+  intercepted call can only ever own one ticket.
+
+# --------------------------------------------------------------------------- #
+# 1. Shared SQLite table
+# --------------------------------------------------------------------------- #
+# Stored in the same WAL-mode database as `tool_audit_log`
+# (PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;). Both stacks issue this
+# DDL verbatim at startup; `IF NOT EXISTS` makes the two initialisers idempotent
+# regardless of which stack opened the file first.
+sqlite:
+  table: tool_approvals
+  ddl: |
+    CREATE TABLE IF NOT EXISTS tool_approvals (
+        approval_id      TEXT PRIMARY KEY,
+        call_id          TEXT NOT NULL,
+        trace_id         TEXT NOT NULL,
+        session_id       TEXT NOT NULL,
+        tool_name        TEXT NOT NULL,
+        arguments_json   TEXT NOT NULL,
+        matched_rule_id  TEXT NOT NULL,
+        reason           TEXT,
+        status           TEXT NOT NULL, -- pending | approved | rejected
+        reviewer         TEXT,
+        review_reason    TEXT,
+        created_at_utc   TEXT NOT NULL,
+        reviewed_at_utc  TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_approvals_status ON tool_approvals (status, created_at_utc);
+
+  columns:
+    approval_id:
+      type: string
+      format: uuid
+      description: >
+        Server-generated UUID4 issued when the ticket is created. This is the
+        identifier used by every REST path below and by the `approval_id` field
+        returned to the model and to the caller.
+    call_id:
+      type: string
+      description: >
+        `call_id` of the intercepted tool call that triggered the rule
+        (contracts/mcp-tool-call.schema.yaml). Not unique: a retried call may
+        raise a second ticket.
+    trace_id:
+      type: string
+      description: W3C OpenTelemetry trace identifier (32 hex chars) of the originating request.
+    session_id:
+      type: string
+    tool_name:
+      type: string
+    arguments_json:
+      type: string
+      description: >
+        Canonical JSON of the proposed arguments, serialized with sorted keys and
+        compact separators so both stacks store byte-identical text.
+    matched_rule_id:
+      type: string
+      description: Policy rule id that produced `require_approval` (default `default_action`).
+    reason:
+      type: string
+      description: Policy rule reason handed to the model and shown to the operator.
+    status:
+      type: string
+      enum: [pending, approved, rejected]
+    reviewer:
+      type: string
+      description: Operator identity supplied in the decision body. NULL while pending.
+    review_reason:
+      type: string
+      description: Optional free-text operator note. NULL while pending or when omitted.
+    created_at_utc:
+      type: string
+      format: date-time
+      description: RFC 3339 UTC timestamp, always suffixed with `Z`.
+    reviewed_at_utc:
+      type: string
+      format: date-time
+      description: RFC 3339 UTC timestamp of the decision. NULL while pending.
+
+  invariants:
+    - id: terminal-status-is-immutable
+      description: >
+        A row may only transition `pending -> approved` or `pending -> rejected`.
+        Any further decision attempt on an already decided ticket is rejected with
+        HTTP 409 and never overwrites `reviewer`, `review_reason`, or
+        `reviewed_at_utc`.
+    - id: decision-is-audited
+      description: >
+        Every successful decision writes one additional row into `tool_audit_log`
+        with `decision_action` of `approved_by_operator` or `rejected_by_operator`
+        and `call_id` of `approval-<approval_id>`. The `approval-` prefix keeps the
+        decision row distinct from the original policy-decision row for the same
+        `call_id`, so neither stack ever overwrites the interception audit trail.
+        The decision row carries `model_id` = `unknown` and `turn_index` = 0
+        because the ticket schema does not persist those fields.
+    - id: transition-before-audit
+      description: >
+        The status transition is committed first and the audit row second. A crash
+        in between can therefore leave a decided ticket without an audit row, but
+        can never leave an audit row claiming a decision that was not taken.
+
+# --------------------------------------------------------------------------- #
+# 2. REST contract
+# --------------------------------------------------------------------------- #
+# Base path `/v1/approvals`. All responses are `application/json`. Timestamps are
+# RFC 3339 UTC with a trailing `Z`. Unknown `approval_id` values yield 404 on
+# every path that addresses one.
+rest:
+  approval_record:
+    type: object
+    required:
+      - approval_id
+      - call_id
+      - trace_id
+      - session_id
+      - tool_name
+      - arguments
+      - matched_rule_id
+      - status
+      - created_at_utc
+    properties:
+      approval_id:
+        type: string
+        format: uuid
+      call_id: { type: string }
+      trace_id: { type: string }
+      session_id: { type: string }
+      tool_name: { type: string }
+      arguments:
+        type: object
+        additionalProperties: true
+        description: >
+          `arguments_json` decoded back into an object. The wire form is a JSON
+          object rather than a string so clients do not have to re-parse it.
+      matched_rule_id: { type: string }
+      reason: { type: [string, "null"] }
+      status:
+        type: string
+        enum: [pending, approved, rejected]
+      reviewer: { type: [string, "null"] }
+      review_reason: { type: [string, "null"] }
+      created_at_utc: { type: string, format: date-time }
+      reviewed_at_utc: { type: [string, "null"], format: date-time }
+
+  approval_decision_request:
+    type: object
+    required: [reviewer]
+    properties:
+      reviewer:
+        type: string
+        minLength: 1
+        description: >
+          Operator identity persisted verbatim into `reviewer`. A value that is
+          empty or whitespace-only is a 422, so the audit log never records an
+          unnamed reviewer.
+      reason:
+        type: [string, "null"]
+        description: Optional operator note persisted into `review_reason`.
+
+  errors:
+    not_found:
+      status: 404
+      body:
+        error:
+          code: approval_not_found
+          message: string
+    already_decided:
+      status: 409
+      body:
+        error:
+          code: approval_already_decided
+          current_status: { type: string, enum: [approved, rejected] }
+          message: string
+
+  endpoints:
+    - method: GET
+      path: /v1/approvals
+      query:
+        status:
+          type: string
+          enum: [pending, approved, rejected]
+          required: false
+          description: >
+            Optional filter. Omitted returns every ticket newest-first; a value
+            outside the enum is a 422 validation error.
+      responses:
+        "200":
+          type: object
+          required: [object, data]
+          properties:
+            object: { type: string, const: list }
+            data:
+              type: array
+              description: Matching tickets ordered by `created_at_utc` descending.
+              items: { $ref: "#/rest/approval_record" }
+
+    - method: GET
+      path: /v1/approvals/{approval_id}
+      responses:
+        "200": { $ref: "#/rest/approval_record" }
+        "404": { $ref: "#/rest/errors/not_found" }
+
+    - method: POST
+      path: /v1/approvals/{approval_id}/approve
+      request: { $ref: "#/rest/approval_decision_request" }
+      responses:
+        "200":
+          description: >
+            Transitions `pending -> approved`, writes the
+            `approved_by_operator` audit row, and returns the updated record.
+          $ref: "#/rest/approval_record"
+        "404": { $ref: "#/rest/errors/not_found" }
+        "409": { $ref: "#/rest/errors/already_decided" }
+
+    - method: POST
+      path: /v1/approvals/{approval_id}/reject
+      request: { $ref: "#/rest/approval_decision_request" }
+      responses:
+        "200":
+          description: >
+            Transitions `pending -> rejected`, writes the
+            `rejected_by_operator` audit row, and returns the updated record.
+          $ref: "#/rest/approval_record"
+        "404": { $ref: "#/rest/errors/not_found" }
+        "409": { $ref: "#/rest/errors/already_decided" }
+
+# --------------------------------------------------------------------------- #
+# 3. How a ticket is raised
+# --------------------------------------------------------------------------- #
+# Both `POST /v1/tool-calls` and the `POST /v1/chat/completions` interception
+# loop create a pending ticket the moment the policy engine returns
+# `require_approval`. The tool call is never executed in either case.
+raise:
+  tool_calls_endpoint:
+    description: >
+      `POST /v1/tool-calls` answers 200 with `result.status` = `pending_approval`,
+      `result.error_code` = `approval_required`, and the new `result.approval_id`.
+      `approval_id` is optional and defaults to null on every other status, so
+      clients written against the pre-approval contract keep working unchanged.
+    result_fields:
+      status: pending_approval
+      error_code: approval_required
+      approval_id: { type: [string, "null"], format: uuid }
+
+  chat_completions_loop:
+    description: >
+      The guarded loop feeds the model a synthetic tool message instead of a
+      denial, so the model can tell an operator hold apart from a hard policy
+      block and can quote the ticket back to the user.
+    synthetic_tool_message:
+      status: pending_approval
+      error_code: approval_required
+      approval_id: { type: string, format: uuid }
+      reason: { type: [string, "null"] }
+
+  audit_log:
+    description: >
+      The interception row itself is unchanged: `decision_action` stays
+      `require_approval` and `execution_status` stays `pending_approval` in
+      `tool_audit_log`, so pre-Milestone-3 audit queries keep their meaning.
