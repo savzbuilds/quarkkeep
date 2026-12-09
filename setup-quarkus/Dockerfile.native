@@ -1,0 +1,112 @@
+# syntax=docker/dockerfile:1
+#
+# QuarkKeep Quarkus native -- GraalVM / Mandrel 25 native-image build.
+#
+# This is the "quarkus-native" benchmark target: the same gateway as Dockerfile
+# compiled to a single self-contained native executable with Mandrel 25, so the
+# runtime stage ships a minimal OS image and one native binary -- no JVM, no
+# fast-jar, and a startup measured in milliseconds instead of seconds.
+#
+# Build context is setup-quarkus/ (so setup-quarkus/.dockerignore applies):
+#   docker build -f setup-quarkus/Dockerfile.native -t quarkkeep/quarkus-native-gateway:local setup-quarkus
+#
+# The shared policy contracts are NOT baked into the image; they are mounted
+# read-only at /app/contracts by docker-compose.yml (or `docker run -v`).
+# See the "Running in Containers" section of README.md.
+
+ARG MANDREL_IMAGE=quay.io/quarkus/ubi9-quarkus-mandrel-builder-image:jdk-25
+ARG RUNTIME_IMAGE=registry.access.redhat.com/ubi9/ubi-minimal
+ARG MAVEN_VERSION=3.9.11
+
+# ---------------------------------------------------------------------------
+# Stage 1: build the native executable with Mandrel 25.
+# ---------------------------------------------------------------------------
+# The Mandrel builder image is RHEL 9.9 (glibc 2.34) and ships JDK 25, Mandrel's
+# native-image, and the full C toolchain (gcc, glibc-devel, zlib-devel), but no
+# Maven. It runs as uid 1001 by default, so we switch to root to install Maven
+# and to keep the ~/.m2 cache mount at /root/.m2, mirroring Dockerfile.
+FROM ${MANDREL_IMAGE} AS builder
+
+USER root
+
+WORKDIR /build
+
+# Install a pinned Apache Maven. The builder image deliberately omits it so the
+# toolchain stays lean; we fetch the official binary distribution rather than a
+# distro package so no second JDK is pulled in alongside Mandrel's JAVA_HOME.
+ARG MAVEN_VERSION
+RUN curl -fsSL \
+      "https://archive.apache.org/dist/maven/maven-3/${MAVEN_VERSION}/binaries/apache-maven-${MAVEN_VERSION}-bin.tar.gz" \
+      -o /tmp/maven.tar.gz \
+    && tar -xzf /tmp/maven.tar.gz -C /opt \
+    && ln -s "/opt/apache-maven-${MAVEN_VERSION}" /opt/maven \
+    && rm -f /tmp/maven.tar.gz
+
+ENV PATH="/opt/maven/bin:${PATH}"
+
+# quarkus.otel.enabled is resolved during augmentation, not at runtime, so the
+# native baseline bakes telemetry off here -- identical to the fast-jar Dockerfile.
+ARG QUARKKEEP_OTEL_ENABLED=false
+ENV QUARKKEEP_OTEL_ENABLED=${QUARKKEEP_OTEL_ENABLED}
+
+COPY pom.xml ./
+COPY src ./src
+
+# Build the native executable in-image. container-build=false because this stage
+# already IS the Mandrel builder (native-image is on PATH under /opt/mandrel/bin);
+# Quarkus must not spin up a second build container. The /root/.m2 cache mount
+# keeps rebuilds fast and never reaches the final image.
+RUN --mount=type=cache,target=/root/.m2 \
+    mvn package -Pnative -DskipTests -B -Dquarkus.native.container-build=false
+
+# ---------------------------------------------------------------------------
+# Stage 2: minimal native runtime.
+# ---------------------------------------------------------------------------
+# ubi-minimal is RHEL 9.9 with glibc 2.34 -- the exact glibc the Mandrel builder
+# compiled against, so the native binary's dynamic links resolve identically.
+FROM ${RUNTIME_IMAGE} AS runtime
+
+# Kept in sync with the builder stage so the baked-in default matches the
+# advertised runtime value.
+ARG QUARKKEEP_OTEL_ENABLED=false
+
+LABEL org.opencontainers.image.title="QuarkKeep Quarkus Native Gateway" \
+      org.opencontainers.image.description="Policy-gated local AI and MCP gateway on Quarkus 4 and Mandrel 25 GraalVM native-image" \
+      org.opencontainers.image.licenses="TBD"
+
+# Identical env-var interface to the fast-jar Quarkus image and the Python image,
+# plus the two Quarkus transport overrides so the HTTP surface binds in-container.
+ENV QUARKKEEP_POLICY_PATH=/app/contracts/default-policy.yaml \
+    QUARKKEEP_GUARDRAILS_PATH=/app/contracts/guardrails.yaml \
+    QUARKKEEP_AUDIT_DB=/data/audit.db \
+    QUARKKEEP_MODEL_BASE_URL=http://host.docker.internal:8080/v1 \
+    QUARKKEEP_MODEL_NAME=local-default \
+    QUARKKEEP_MODEL_API_KEY=local-llama-cpp \
+    QUARKKEEP_OTEL_ENABLED=${QUARKKEEP_OTEL_ENABLED} \
+    QUARKUS_HTTP_HOST=0.0.0.0 \
+    QUARKUS_HTTP_PORT=8080
+
+# Unprivileged runtime user plus a writable /data for the SQLite WAL audit log
+# (WAL needs a writable directory for audit.db-wal and audit.db-shm). /tmp stays
+# world-writable (1777) so sqlite-jdbc can extract its bundled libsqlitejdbc.so
+# there at first use, exactly as it does in the fast-jar image. ubi-minimal ships
+# no /usr/sbin/nologin, so the service account gets /bin/false as its no-login shell.
+RUN groupadd --gid 10001 quarkkeep \
+    && useradd --uid 10001 --gid quarkkeep --home-dir /home/quarkkeep \
+       --shell /bin/false quarkkeep \
+    && mkdir -p /app /data \
+    && chown -R quarkkeep:quarkkeep /app /data
+
+WORKDIR /app
+
+# Single static native executable, renamed to a stable path so the ENTRYPOINT and
+# any process tooling can reference it without the version in the filename.
+COPY --from=builder --chown=quarkkeep:quarkkeep /build/target/quarkkeep-gateway-*-runner /app/quarkkeep-runner
+
+USER quarkkeep
+
+EXPOSE 8080
+
+# Exec form, no wrapper shell: the native binary is PID 1 and receives SIGTERM
+# directly, giving the fast-jar image's cold-start and footprint advantages.
+ENTRYPOINT ["/app/quarkkeep-runner"]
