@@ -35,6 +35,17 @@ public class PolicyService {
         return engine.getPolicySha256();
     }
 
+    /**
+     * Output-guardrail retry budget for the bounded chat-completion loop.
+     *
+     * <p>Read straight from the loaded policy document, defaulting to
+     * {@link PolicyEngine#DEFAULT_MAX_RETRIES} when the policy is unloaded so the loop
+     * stays bounded no matter what happened at load time.
+     */
+    public int getMaxRetries() {
+        return engine.getMaxRetries();
+    }
+
     public PolicyDecision evaluate(String callId, String toolName, Map<String, Object> arguments) {
         return engine.evaluate(callId, toolName, arguments);
     }

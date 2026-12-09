@@ -25,6 +25,15 @@ public final class PolicyEngine {
     public static final String POLICY_LOAD_ERROR_RULE_ID = "policy_load_error";
     public static final String DEFAULT_ACTION_RULE_ID = "default_action";
 
+    /**
+     * Retry budget used when the policy document is missing or failed to load.
+     *
+     * <p>Mirrors {@code quarkkeep_py.policy.engine.DEFAULT_MAX_RETRIES}: the guarded
+     * chat-completion loop stays bounded even with no policy loaded, so a broken
+     * ruleset can never turn the bounded retry loop into an unbounded one.
+     */
+    public static final int DEFAULT_MAX_RETRIES = 2;
+
     private static final Object MISSING_SENTINEL = new Object();
 
     private final PolicyDocument document;
@@ -77,6 +86,16 @@ public final class PolicyEngine {
             return UNLOADED_HASH;
         }
         return document.sha256();
+    }
+
+    /**
+     * Output-guardrail retry budget declared by {@code policy.max_retries}.
+     *
+     * <p>Falls back to {@link #DEFAULT_MAX_RETRIES} when the policy failed to load, so an
+     * unloaded engine degrades to the contract default instead of an unbounded budget.
+     */
+    public int getMaxRetries() {
+        return document == null ? DEFAULT_MAX_RETRIES : document.maxRetries();
     }
 
     public PolicyDecision evaluate(String callId, String toolName, Map<String, Object> arguments) {

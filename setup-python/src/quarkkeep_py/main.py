@@ -10,9 +10,13 @@ import json
 import os
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 
+from quarkkeep_py.agent import ChatOrchestrator, InputGuardrailBlockedError
 from quarkkeep_py.api.models import (
+    ChatCompletionRequest,
+    ChatCompletionResponse,
     ContentBlock,
     HealthResponse,
     ModelListResponse,
@@ -22,7 +26,7 @@ from quarkkeep_py.api.models import (
     ToolCallResponse,
     ToolCallResultModel,
 )
-from quarkkeep_py.api.router_client import OpenAiModelClient
+from quarkkeep_py.api.router_client import OpenAiModelClient, UpstreamError
 from quarkkeep_py.audit.repository import AuditRecord, AuditRepository
 from quarkkeep_py.guardrails.engine import GuardrailEngine
 from quarkkeep_py.policy.engine import PolicyEngine
@@ -79,10 +83,43 @@ def create_app(
         version="0.1.0",
         lifespan=lifespan,
     )
+    chat_orchestrator = ChatOrchestrator(
+        guardrail_engine=guardrail_engine,
+        policy_engine=policy_engine,
+        audit_repo=audit_repo,
+        model_client=model_client,
+    )
+
     gateway.state.policy_engine = policy_engine
     gateway.state.guardrail_engine = guardrail_engine
     gateway.state.audit_repo = audit_repo
     gateway.state.model_client = model_client
+    gateway.state.chat_orchestrator = chat_orchestrator
+
+    @gateway.exception_handler(InputGuardrailBlockedError)
+    async def input_guardrail_blocked(
+        _request: Request,
+        exc: InputGuardrailBlockedError,
+    ) -> JSONResponse:
+        """Input guardrail rejections surface as 403 policy_denied, never as a 500."""
+        return JSONResponse(
+            status_code=403,
+            content={
+                "error": {
+                    "code": "policy_denied",
+                    "rule_id": exc.rule_id,
+                    "message": exc.reason,
+                }
+            },
+        )
+
+    @gateway.exception_handler(UpstreamError)
+    async def upstream_failed(_request: Request, exc: UpstreamError) -> JSONResponse:
+        """An unreachable or failing model backend is a bad gateway, not a policy denial."""
+        return JSONResponse(
+            status_code=502,
+            content={"error": {"code": exc.error_code, "message": exc.message}},
+        )
 
     @gateway.get("/health", response_model=HealthResponse)
     async def health() -> HealthResponse:
@@ -95,6 +132,13 @@ def create_app(
     @gateway.get("/v1/models", response_model=ModelListResponse)
     async def list_models() -> ModelListResponse:
         return ModelListResponse(data=[ModelObject(id=model_client.get_default_model_name())])
+
+    @gateway.post("/v1/chat/completions", response_model=ChatCompletionResponse)
+    async def create_chat_completion(
+        request: ChatCompletionRequest,
+    ) -> ChatCompletionResponse:
+        """Policy-gated chat completion: input guard, tool policy loop, output guard."""
+        return await chat_orchestrator.run(request)
 
     @gateway.post("/v1/tool-calls", response_model=ToolCallResponse)
     async def handle_tool_call(request: ToolCallRequest) -> ToolCallResponse:

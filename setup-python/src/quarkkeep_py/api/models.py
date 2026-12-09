@@ -65,3 +65,54 @@ class ToolCallResponse(BaseModel):
     policy_sha256: str
     decision: PolicyDecisionModel
     result: ToolCallResultModel
+
+
+class ChatMessage(BaseModel):
+    """One OpenAI-compatible conversation turn.
+
+    ``tool_calls`` stays an untyped list of dicts because the upstream provider
+    shape (``id``, ``type``, ``function.name``, ``function.arguments``) is passed
+    through to the policy engine verbatim rather than re-modelled here.
+    """
+
+    role: Literal["system", "user", "assistant", "tool"]
+    content: str | None = ""
+    tool_call_id: str | None = None
+    tool_calls: list[dict[str, Any]] | None = None
+
+
+class ChatCompletionRequest(BaseModel):
+    """``POST /v1/chat/completions`` request body from the shared OpenAPI contract."""
+
+    model: str = Field(min_length=1)
+    messages: list[ChatMessage] = Field(min_length=1)
+    temperature: float = 0.0
+    seed: int | None = None
+    max_tokens: int | None = Field(default=None, ge=1)
+    stream: bool = False
+
+
+class ChatCompletionChoice(BaseModel):
+    index: int
+    message: ChatMessage
+    finish_reason: Literal["stop", "length", "tool_calls", "policy_denied"]
+
+
+class QuarkKeepAuditSummary(BaseModel):
+    """QuarkKeep-only extension carrying the interception counters for one request."""
+
+    trace_id: str
+    tool_calls_evaluated: int = Field(ge=0)
+    tool_calls_denied: int = Field(ge=0)
+    retries: int = Field(ge=0)
+
+
+class ChatCompletionResponse(BaseModel):
+    """``POST /v1/chat/completions`` 200 body: OpenAI fields plus ``quarkkeep_audit``."""
+
+    id: str
+    object: Literal["chat.completion"] = "chat.completion"
+    created: int
+    model: str
+    choices: list[ChatCompletionChoice]
+    quarkkeep_audit: QuarkKeepAuditSummary

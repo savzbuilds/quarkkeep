@@ -20,6 +20,10 @@ UNLOADED_HASH = "unloaded"
 POLICY_LOAD_ERROR_RULE_ID = "policy_load_error"
 DEFAULT_ACTION_RULE_ID = "default_action"
 
+# Mirrors the contract default in contracts/policy-rules.schema.yaml; used when a
+# policy fails to load so the guarded loop still stays bounded instead of unbounded.
+DEFAULT_MAX_RETRIES = 2
+
 RULE_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{2,63}$")
 ALLOWED_ACTIONS = frozenset({"allow", "deny", "require_approval"})
 ALLOWED_OPERATORS = frozenset({"equals", "prefix", "regex", "not_prefix", "max_length"})
@@ -343,6 +347,17 @@ class PolicyEngine:
         if self._document is None:
             return UNLOADED_HASH
         return self._document.sha256
+
+    @property
+    def max_retries(self) -> int:
+        """Bounded output-guardrail retry budget shared by both gateway stacks.
+
+        Falls back to the contract default of 2 when the policy failed to load, so
+        a broken ruleset can never turn the retry loop into an unbounded one.
+        """
+        if self._document is None:
+            return DEFAULT_MAX_RETRIES
+        return self._document.max_retries
 
     def evaluate(
         self,
