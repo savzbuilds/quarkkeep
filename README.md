@@ -21,6 +21,14 @@ Both gateways implement the exact same OpenAI-compatible HTTP surface (`/health`
 
 Benchmark runs evaluate three targets on each ecosystem's production-recommended baseline: `quarkus-native` (Mandrel 25), `quarkus-jvm` (Temurin 25 LTS), and `python-cpython` (CPython 3.15 via `uv`). Local developer machines may run newer or adjacent toolchains during editing, while benchmark runs stay pinned to these baselines.
 
+## Milestone 1 Status
+
+- **Policy engine**: Shared YAML loader, `contracts/policy-rules.schema.yaml` validator, tool glob matching, argument predicates (`equals`, `prefix`, `regex`, `not_prefix`, `max_length`), per-rule rate limits, explicit-deny precedence, `default_action` fallback, fail-closed handling, and `policy_sha256` exposed on `GET /health` in both stacks.
+- **Proxy endpoint**: `POST /v1/tool-calls` accepting `contracts/mcp-tool-call.schema.yaml` in both `setup-quarkus` (virtual threads) and `setup-python` (FastAPI and Pydantic v2), forwarding `allow` outcomes through an OpenAI-compatible client configured via `QUARKKEEP_MODEL_BASE_URL` (default `http://localhost:8080/v1`).
+- **Audit log**: Every policy decision persisted into SQLite in WAL mode using the shared `tool_audit_log` DDL in both stacks.
+- **Shared test vectors**: 20 cross-stack test vectors in [contracts/test-vectors/policy-cases.yaml](contracts/test-vectors/policy-cases.yaml) consumed by both `quarkus-junit5` and `pytest`.
+- **Bench policy mode**: `bench/runner.py --mode policy` sends the shared vectors to both HTTP gateways, verifies matching decisions and `policy_sha256` hashes, and exits nonzero on any mismatch.
+
 ## Roadmap
 
 - **Week 1**: Proxy, shared YAML policy engine, and SQLite audit log in both stacks.

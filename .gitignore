@@ -7,6 +7,7 @@ setup-quarkus/target/
 __pycache__/
 *.pyc
 .pytest_cache/
+uv.lock
 
 # SQLite audit logs and benchmark outputs
 *.db

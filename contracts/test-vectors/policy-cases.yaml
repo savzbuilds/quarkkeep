@@ -1,0 +1,339 @@
+# QuarkKeep Shared Policy Engine Test Vectors (v1)
+# Consumed by setup-quarkus (JUnit 5), setup-python (pytest), and bench/runner.py.
+version: "1.0"
+default_policy: "../default-policy.yaml"
+
+cases:
+  # Default policy cases (also sent over HTTP by bench/runner.py policy mode)
+  - id: allow-workspace-readme
+    policy: default
+    description: Allow reading a regular file inside /workspace/.
+    request:
+      tool_name: "fs.read_file"
+      arguments:
+        path: "/workspace/README.md"
+    expected:
+      action: allow
+      matched_rule_id: allow-workspace-read
+
+  - id: deny-workspace-env-secret
+    policy: default
+    description: Explicit deny rule overrides workspace allow for .env secrets.
+    request:
+      tool_name: "fs.read_file"
+      arguments:
+        path: "/workspace/.env"
+    expected:
+      action: deny
+      matched_rule_id: deny-secret-files
+
+  - id: deny-workspace-pem-key
+    policy: default
+    description: Regex predicate blocks private key PEM files via fs.* glob.
+    request:
+      tool_name: "fs.stat_file"
+      arguments:
+        path: "/workspace/certs/server.pem"
+    expected:
+      action: deny
+      matched_rule_id: deny-secret-files
+
+  - id: deny-id-rsa-secret
+    policy: default
+    description: Regex predicate blocks id_rsa key files on write too.
+    request:
+      tool_name: "fs.write_file"
+      arguments:
+        path: "/workspace/.ssh/id_rsa"
+    expected:
+      action: deny
+      matched_rule_id: deny-secret-files
+
+  - id: require-approval-workspace-write
+    policy: default
+    description: Writing a normal workspace file requires operator approval.
+    request:
+      tool_name: "fs.write_file"
+      arguments:
+        path: "/workspace/notes.txt"
+        content: "hello"
+    expected:
+      action: require_approval
+      matched_rule_id: approve-workspace-write
+
+  - id: deny-shell-exec-glob
+    policy: default
+    description: Glob shell.* matches shell.exec and denies execution.
+    request:
+      tool_name: "shell.exec"
+      arguments:
+        command: "id"
+    expected:
+      action: deny
+      matched_rule_id: deny-shell-exec
+
+  - id: deny-shell-spawn-glob
+    policy: default
+    description: Glob shell.* matches shell.spawn as well.
+    request:
+      tool_name: "shell.spawn"
+      arguments:
+        command: "ls"
+    expected:
+      action: deny
+      matched_rule_id: deny-shell-exec
+
+  - id: default-action-outside-workspace
+    policy: default
+    description: Reading outside /workspace/ falls back to default_action deny.
+    request:
+      tool_name: "fs.read_file"
+      arguments:
+        path: "/etc/passwd"
+    expected:
+      action: deny
+      matched_rule_id: default_action
+
+  - id: default-action-unknown-tool
+    policy: default
+    description: Unknown tool falls back to default_action deny.
+    request:
+      tool_name: "net.http_get"
+      arguments:
+        url: "https://example.com"
+    expected:
+      action: deny
+      matched_rule_id: default_action
+
+  - id: default-action-missing-arg
+    policy: default
+    description: Missing required constraint argument falls back to default_action.
+    request:
+      tool_name: "fs.read_file"
+      arguments: {}
+    expected:
+      action: deny
+      matched_rule_id: default_action
+
+  # Custom inline policy cases (predicates, globs, nested paths, rate limits)
+  - id: predicate-equals-string-match
+    policy: inline
+    description: Equals predicate allows exact string match on nested dotted path.
+    policy_yaml: |
+      version: "1.0"
+      default_action: deny
+      rules:
+        - id: allow-read-only-mode
+          tool: "db.query"
+          action: allow
+          arg_constraints:
+            - path: "options.mode"
+              operator: equals
+              value: "readonly"
+    request:
+      tool_name: "db.query"
+      arguments:
+        options:
+          mode: "readonly"
+        sql: "SELECT 1"
+    expected:
+      action: allow
+      matched_rule_id: allow-read-only-mode
+
+  - id: predicate-equals-boolean-int
+    policy: inline
+    description: Equals predicate matches boolean and integer types strictly.
+    policy_yaml: |
+      version: "1.0"
+      default_action: deny
+      rules:
+        - id: allow-dry-run-limit
+          tool: "deploy.plan"
+          action: allow
+          arg_constraints:
+            - path: "dry_run"
+              operator: equals
+              value: true
+            - path: "replicas"
+              operator: equals
+              value: 2
+    request:
+      tool_name: "deploy.plan"
+      arguments:
+        dry_run: true
+        replicas: 2
+    expected:
+      action: allow
+      matched_rule_id: allow-dry-run-limit
+
+  - id: predicate-not-prefix-deny
+    policy: inline
+    description: not_prefix predicate blocks paths outside /safe/.
+    policy_yaml: |
+      version: "1.0"
+      default_action: allow
+      rules:
+        - id: deny-non-safe-prefix
+          tool: "fs.read_*"
+          action: deny
+          arg_constraints:
+            - path: "path"
+              operator: not_prefix
+              value: "/safe/"
+          reason: "Only /safe/ paths are permitted."
+    request:
+      tool_name: "fs.read_bytes"
+      arguments:
+        path: "/tmp/secret.bin"
+    expected:
+      action: deny
+      matched_rule_id: deny-non-safe-prefix
+
+  - id: predicate-max-length-allow
+    policy: inline
+    description: max_length predicate allows argument within character limit.
+    policy_yaml: |
+      version: "1.0"
+      default_action: deny
+      rules:
+        - id: allow-short-prompt
+          tool: "note.append"
+          action: allow
+          arg_constraints:
+            - path: "text"
+              operator: max_length
+              value: 10
+    request:
+      tool_name: "note.append"
+      arguments:
+        text: "0123456789"
+    expected:
+      action: allow
+      matched_rule_id: allow-short-prompt
+
+  - id: predicate-max-length-exceeded
+    policy: inline
+    description: max_length predicate does not match when text exceeds character limit.
+    policy_yaml: |
+      version: "1.0"
+      default_action: deny
+      rules:
+        - id: allow-short-prompt
+          tool: "note.append"
+          action: allow
+          arg_constraints:
+            - path: "text"
+              operator: max_length
+              value: 10
+    request:
+      tool_name: "note.append"
+      arguments:
+        text: "0123456789a"
+    expected:
+      action: deny
+      matched_rule_id: default_action
+
+  - id: glob-question-mark-match
+    policy: inline
+    description: Single-character glob ? matches exact tool name length.
+    policy_yaml: |
+      version: "1.0"
+      default_action: deny
+      rules:
+        - id: allow-kv-v1
+          tool: "kv.v?.get"
+          action: allow
+    request:
+      tool_name: "kv.v1.get"
+      arguments: {}
+    expected:
+      action: allow
+      matched_rule_id: allow-kv-v1
+
+  - id: rate-limit-enforcement
+    policy: inline
+    description: Per-rule rate limit allows up to max_calls and denies the excess call.
+    policy_yaml: |
+      version: "1.0"
+      default_action: deny
+      rules:
+        - id: allow-limited-read
+          tool: "fs.read_file"
+          action: allow
+          rate_limit:
+            max_calls: 2
+            window_seconds: 60
+    requests:
+      - tool_name: "fs.read_file"
+        arguments:
+          path: "/workspace/a.txt"
+      - tool_name: "fs.read_file"
+        arguments:
+          path: "/workspace/b.txt"
+      - tool_name: "fs.read_file"
+        arguments:
+          path: "/workspace/c.txt"
+    expected_sequence:
+      - action: allow
+        matched_rule_id: allow-limited-read
+      - action: allow
+        matched_rule_id: allow-limited-read
+      - action: deny
+        matched_rule_id: allow-limited-read
+
+  # Fail-closed malformed policy cases
+  - id: fail-closed-malformed-yaml
+    policy: inline
+    expect_policy_error: true
+    description: Malformed YAML syntax fails closed and denies all tool calls.
+    policy_yaml: |
+      version: "1.0"
+      default_action: allow
+      rules: [
+        unclosed: bracket
+    request:
+      tool_name: "fs.read_file"
+      arguments:
+        path: "/workspace/README.md"
+    expected:
+      action: deny
+      matched_rule_id: policy_load_error
+
+  - id: fail-closed-invalid-schema-version
+    policy: inline
+    expect_policy_error: true
+    description: Unsupported policy version fails schema validation and fails closed.
+    policy_yaml: |
+      version: "2.0"
+      default_action: allow
+      rules: []
+    request:
+      tool_name: "fs.read_file"
+      arguments:
+        path: "/workspace/README.md"
+    expected:
+      action: deny
+      matched_rule_id: policy_load_error
+
+  - id: fail-closed-invalid-operator
+    policy: inline
+    expect_policy_error: true
+    description: Unknown constraint operator fails validation and fails closed.
+    policy_yaml: |
+      version: "1.0"
+      default_action: allow
+      rules:
+        - id: bad-op-rule
+          tool: "fs.*"
+          action: allow
+          arg_constraints:
+            - path: "path"
+              operator: contains
+              value: "/workspace/"
+    request:
+      tool_name: "fs.read_file"
+      arguments:
+        path: "/workspace/README.md"
+    expected:
+      action: deny
+      matched_rule_id: policy_load_error

@@ -10,3 +10,4 @@ dependencies = [
 
 [tool.uv]
 managed = true
+environments = ["sys_platform == 'linux'"]

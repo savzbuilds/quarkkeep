@@ -22,8 +22,8 @@
         <quarkus.platform.artifact-id>quarkus-bom</quarkus.platform.artifact-id>
         <quarkus.platform.version>4.0.1</quarkus.platform.version>
         <quarkus-langchain4j.version>2.0.0</quarkus-langchain4j.version>
-        <quarkus-mcp-server.version>2.1.0</quarkus-mcp-server.version>
-        <quarkus-jdbc-sqlite4j.version>0.0.8</quarkus-jdbc-sqlite4j.version>
+        <quarkus-mcp-server.version>3.0.0.Alpha1</quarkus-mcp-server.version>
+        <sqlite-jdbc.version>3.55.0.0</sqlite-jdbc.version>
     </properties>
 
     <dependencyManagement>
@@ -101,15 +101,11 @@
             <artifactId>quarkus-micrometer-opentelemetry</artifactId>
         </dependency>
 
-        <!-- Native-safe SQLite audit log (Chicory Wasm) -->
+        <!-- SQLite WAL audit log driver -->
         <dependency>
-            <groupId>io.quarkus</groupId>
-            <artifactId>quarkus-agroal</artifactId>
-        </dependency>
-        <dependency>
-            <groupId>io.quarkiverse.jdbc</groupId>
-            <artifactId>quarkus-jdbc-sqlite4j</artifactId>
-            <version>${quarkus-jdbc-sqlite4j.version}</version>
+            <groupId>org.xerial</groupId>
+            <artifactId>sqlite-jdbc</artifactId>
+            <version>${sqlite-jdbc.version}</version>
         </dependency>
 
         <!-- Test dependencies -->

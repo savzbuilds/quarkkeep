@@ -1,16 +1,12 @@
 package dev.quarkkeep.api;
 
+import dev.quarkkeep.policy.PolicyService;
 import io.smallrye.common.annotation.RunOnVirtualThread;
+import jakarta.inject.Inject;
 import jakarta.ws.rs.GET;
 import jakarta.ws.rs.Path;
 import jakarta.ws.rs.Produces;
 import jakarta.ws.rs.core.MediaType;
-import java.io.IOException;
-import java.nio.file.Files;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
-import java.util.HexFormat;
-import org.eclipse.microprofile.config.inject.ConfigProperty;
 
 /**
  * Readiness probe implementing GET /health from contracts/openai-endpoint.openapi.yaml.
@@ -19,8 +15,8 @@ import org.eclipse.microprofile.config.inject.ConfigProperty;
 @Produces(MediaType.APPLICATION_JSON)
 public class HealthResource {
 
-    @ConfigProperty(name = "quarkkeep.policy.path", defaultValue = "../contracts/default-policy.yaml")
-    String policyPath;
+    @Inject
+    PolicyService policyService;
 
     @GET
     @RunOnVirtualThread
@@ -28,17 +24,7 @@ public class HealthResource {
         String stack = System.getProperty("org.graalvm.nativeimage.imagecode") != null
                 ? "quarkus-native"
                 : "quarkus-jvm";
-        return new HealthResponse("ok", stack, computePolicySha256(policyPath));
-    }
-
-    private static String computePolicySha256(String path) {
-        try {
-            byte[] bytes = Files.readAllBytes(java.nio.file.Path.of(path));
-            byte[] digest = MessageDigest.getInstance("SHA-256").digest(bytes);
-            return HexFormat.of().formatHex(digest);
-        } catch (IOException | NoSuchAlgorithmException e) {
-            return "unloaded";
-        }
+        return new HealthResponse("ok", stack, policyService.getPolicySha256());
     }
 
     public record HealthResponse(String status, String stack, String policy_sha256) {

@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Stack-neutral HTTP benchmark runner stub for QuarkKeep.
+"""Stack-neutral HTTP benchmark and policy-parity runner for QuarkKeep.
 
-Measures cold start, idle RSS, multi-turn tool-calling suite pass rate, and
-concurrent fan-out against any gateway implementing contracts/openai-endpoint.openapi.yaml.
+Measures cold start, idle RSS, multi-turn tool-calling suite pass rate,
+concurrent fan-out, and cross-gateway policy parity against gateways
+implementing contracts/openai-endpoint.openapi.yaml and
+contracts/mcp-tool-call.schema.yaml.
 """
 
 from __future__ import annotations
@@ -10,12 +12,14 @@ from __future__ import annotations
 import argparse
 import asyncio
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
 import platform
 import statistics
 import subprocess
+import sys
 import time
 import uuid
 
@@ -108,6 +112,169 @@ async def run_fanout_probe(base_url: str, concurrency: int, total_requests: int,
     }
 
 
+async def run_policy_parity(args: argparse.Namespace) -> tuple[dict, bool]:
+    """Send shared test vectors to both gateways and verify identical decisions and policy hashes."""
+    vectors_path = Path(args.vectors)
+    if not vectors_path.is_file():
+        candidate = Path(__file__).resolve().parent / args.vectors
+        if candidate.is_file():
+            vectors_path = candidate
+
+    doc = load_suite(vectors_path)
+    cases = [
+        case for case in doc.get("cases", [])
+        if case.get("policy") == "default" and not case.get("expect_policy_error")
+    ]
+
+    expected_file_hash: str | None = None
+    default_policy_rel = doc.get("default_policy")
+    if isinstance(default_policy_rel, str):
+        policy_file = (vectors_path.parent / default_policy_rel).resolve()
+        if policy_file.is_file():
+            expected_file_hash = hashlib.sha256(policy_file.read_bytes()).hexdigest()
+
+    quarkus_base = args.quarkus_url.rstrip("/")
+    python_base = args.python_url.rstrip("/")
+
+    mismatches: list[dict] = []
+    case_results: list[dict] = []
+
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        q_health_resp = await client.get(f"{quarkus_base}/health")
+        p_health_resp = await client.get(f"{python_base}/health")
+
+        if q_health_resp.status_code != 200 or p_health_resp.status_code != 200:
+            mismatches.append(
+                {
+                    "case_id": "__health__",
+                    "reason": "non-200 health status",
+                    "quarkus_status": q_health_resp.status_code,
+                    "python_status": p_health_resp.status_code,
+                }
+            )
+            q_hash = ""
+            p_hash = ""
+        else:
+            q_hash = str(q_health_resp.json().get("policy_sha256", ""))
+            p_hash = str(p_health_resp.json().get("policy_sha256", ""))
+            if not q_hash or q_hash != p_hash:
+                mismatches.append(
+                    {
+                        "case_id": "__health__",
+                        "reason": "health policy_sha256 mismatch between gateways",
+                        "quarkus_policy_sha256": q_hash,
+                        "python_policy_sha256": p_hash,
+                    }
+                )
+            if expected_file_hash is not None and (q_hash != expected_file_hash or p_hash != expected_file_hash):
+                mismatches.append(
+                    {
+                        "case_id": "__health__",
+                        "reason": "health policy_sha256 does not match default policy file",
+                        "expected_policy_sha256": expected_file_hash,
+                        "quarkus_policy_sha256": q_hash,
+                        "python_policy_sha256": p_hash,
+                    }
+                )
+
+        session_id = f"bench-policy-{uuid.uuid4().hex[:8]}"
+
+        for idx, case in enumerate(cases):
+            case_id = str(case["id"])
+            req_spec = case["request"]
+            expected = case["expected"]
+
+            payload = {
+                "call_id": str(uuid.uuid4()),
+                "trace_id": uuid.uuid4().hex,
+                "session_id": session_id,
+                "turn_index": idx,
+                "model_id": "local-default",
+                "tool_name": req_spec["tool_name"],
+                "arguments": req_spec.get("arguments", {}),
+                "requested_at_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+            }
+
+            q_resp, p_resp = await asyncio.gather(
+                client.post(f"{quarkus_base}/v1/tool-calls", json=payload),
+                client.post(f"{python_base}/v1/tool-calls", json=payload),
+            )
+
+            if q_resp.status_code != 200 or p_resp.status_code != 200:
+                mismatch = {
+                    "case_id": case_id,
+                    "reason": "non-200 tool-calls HTTP status",
+                    "quarkus_status": q_resp.status_code,
+                    "python_status": p_resp.status_code,
+                }
+                mismatches.append(mismatch)
+                case_results.append({"case_id": case_id, "matched": False, "detail": mismatch})
+                continue
+
+            q_body = q_resp.json()
+            p_body = p_resp.json()
+
+            q_decision = q_body.get("decision", {})
+            p_decision = p_body.get("decision", {})
+
+            q_tuple = (
+                q_decision.get("action"),
+                q_decision.get("matched_rule_id"),
+                q_body.get("policy_sha256"),
+            )
+            p_tuple = (
+                p_decision.get("action"),
+                p_decision.get("matched_rule_id"),
+                p_body.get("policy_sha256"),
+            )
+            exp_action = expected.get("action")
+            exp_rule = expected.get("matched_rule_id")
+
+            case_ok = (
+                q_tuple == p_tuple
+                and q_decision.get("action") == exp_action
+                and q_decision.get("matched_rule_id") == exp_rule
+                and q_body.get("policy_sha256") == q_hash
+            )
+
+            entry = {
+                "case_id": case_id,
+                "matched": case_ok,
+                "expected": {"action": exp_action, "matched_rule_id": exp_rule},
+                "quarkus": {
+                    "action": q_decision.get("action"),
+                    "matched_rule_id": q_decision.get("matched_rule_id"),
+                    "policy_sha256": q_body.get("policy_sha256"),
+                },
+                "python": {
+                    "action": p_decision.get("action"),
+                    "matched_rule_id": p_decision.get("matched_rule_id"),
+                    "policy_sha256": p_body.get("policy_sha256"),
+                },
+            }
+            case_results.append(entry)
+            if not case_ok:
+                mismatches.append(entry)
+
+    passed = len(mismatches) == 0 and len(cases) > 0
+    report = {
+        "mode": "policy",
+        "timestamp_utc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "quarkus_url": quarkus_base,
+        "python_url": python_base,
+        "vectors_path": str(vectors_path),
+        "expected_policy_sha256": expected_file_hash,
+        "quarkus_policy_sha256": q_hash,
+        "python_policy_sha256": p_hash,
+        "total_cases": len(cases),
+        "mismatch_count": len(mismatches),
+        "status": "pass" if passed else "fail",
+        "cases": case_results,
+        "mismatches": mismatches,
+    }
+    return report, passed
+
+
 async def run_benchmark(args: argparse.Namespace) -> dict:
     proc: subprocess.Popen[bytes] | None = None
     cold_start_ms = 0.0
@@ -172,10 +339,14 @@ async def run_benchmark(args: argparse.Namespace) -> dict:
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="QuarkKeep stack-neutral HTTP benchmark runner.")
-    parser.add_argument("--stack", choices=["quarkus-native", "quarkus-jvm", "python-cpython"], required=True)
+    parser = argparse.ArgumentParser(description="QuarkKeep stack-neutral HTTP benchmark and policy runner.")
+    parser.add_argument("--mode", choices=["benchmark", "policy"], default="benchmark")
+    parser.add_argument("--stack", choices=["quarkus-native", "quarkus-jvm", "python-cpython"], default="quarkus-jvm")
     parser.add_argument("--stack-version", default="0.1.0")
     parser.add_argument("--target-url", default="http://127.0.0.1:8080")
+    parser.add_argument("--quarkus-url", default="http://127.0.0.1:8080")
+    parser.add_argument("--python-url", default="http://127.0.0.1:8082")
+    parser.add_argument("--vectors", default="../contracts/test-vectors/policy-cases.yaml")
     parser.add_argument("--spawn-cmd", default="", help="Optional command to launch gateway for cold-start and RSS capture.")
     parser.add_argument("--suite", default="suites/smoke.yaml")
     parser.add_argument("--concurrency", type=int, default=16)
@@ -189,6 +360,16 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    if args.mode == "policy":
+        report, passed = asyncio.run(run_policy_parity(args))
+        rendered = json.dumps(report, indent=2)
+        if args.output:
+            Path(args.output).write_text(rendered + "\n", encoding="utf-8")
+        print(rendered)
+        if not passed:
+            sys.exit(1)
+        return
+
     report = asyncio.run(run_benchmark(args))
     rendered = json.dumps(report, indent=2)
     if args.output:

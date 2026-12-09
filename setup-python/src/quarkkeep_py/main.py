@@ -1,38 +1,140 @@
-"""FastAPI entrypoint stub implementing the shared QuarkKeep HTTP contract."""
+"""FastAPI entrypoint implementing the shared QuarkKeep HTTP and policy contracts."""
 
 from __future__ import annotations
 
-import hashlib
+import asyncio
+from datetime import datetime, timezone
+import json
 import os
 from pathlib import Path
 
 from fastapi import FastAPI
-from pydantic import BaseModel
 
-POLICY_PATH = Path(os.environ.get("QUARKKEEP_POLICY_PATH", "../contracts/default-policy.yaml"))
-
-app = FastAPI(
-    title="QuarkKeep Python Gateway",
-    version="0.1.0",
+from quarkkeep_py.api.models import (
+    ContentBlock,
+    HealthResponse,
+    PolicyDecisionModel,
+    ToolCallRequest,
+    ToolCallResponse,
+    ToolCallResultModel,
 )
+from quarkkeep_py.api.router_client import OpenAiModelClient
+from quarkkeep_py.audit.repository import AuditRecord, AuditRepository
+from quarkkeep_py.policy.engine import PolicyEngine
 
 
-class HealthResponse(BaseModel):
-    status: str
-    stack: str
-    policy_sha256: str
-
-
-def compute_policy_sha256(path: Path) -> str:
-    if not path.is_file():
-        return "unloaded"
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-@app.get("/health", response_model=HealthResponse)
-async def health() -> HealthResponse:
-    return HealthResponse(
-        status="ok",
-        stack="python-cpython",
-        policy_sha256=compute_policy_sha256(POLICY_PATH),
+def create_app(
+    policy_path: Path | str | None = None,
+    audit_db_path: Path | str | None = None,
+    model_base_url: str | None = None,
+) -> FastAPI:
+    resolved_policy_path = Path(
+        policy_path
+        if policy_path is not None
+        else os.environ.get("QUARKKEEP_POLICY_PATH", "../contracts/default-policy.yaml")
     )
+    resolved_audit_db = (
+        str(audit_db_path)
+        if audit_db_path is not None
+        else os.environ.get("QUARKKEEP_AUDIT_DB", "./quarkkeep-python-audit.db")
+    )
+    resolved_model_base_url = (
+        model_base_url
+        if model_base_url is not None
+        else os.environ.get("QUARKKEEP_MODEL_BASE_URL", "http://localhost:8080/v1")
+    )
+    api_key = os.environ.get("QUARKKEEP_MODEL_API_KEY", "local-llama-cpp")
+    default_model = os.environ.get("QUARKKEEP_MODEL_NAME", "local-default")
+
+    policy_engine = PolicyEngine.from_file(resolved_policy_path)
+    audit_repo = AuditRepository(resolved_audit_db)
+    model_client = OpenAiModelClient(
+        base_url=resolved_model_base_url,
+        api_key=api_key,
+        default_model_name=default_model,
+    )
+
+    gateway = FastAPI(
+        title="QuarkKeep Python Gateway",
+        version="0.1.0",
+    )
+    gateway.state.policy_engine = policy_engine
+    gateway.state.audit_repo = audit_repo
+    gateway.state.model_client = model_client
+
+    @gateway.get("/health", response_model=HealthResponse)
+    async def health() -> HealthResponse:
+        return HealthResponse(
+            status="ok",
+            stack="python-cpython",
+            policy_sha256=policy_engine.policy_sha256,
+        )
+
+    @gateway.post("/v1/tool-calls", response_model=ToolCallResponse)
+    async def handle_tool_call(request: ToolCallRequest) -> ToolCallResponse:
+        model_id = model_client.resolve_model_id(request.model_id)
+        decision = policy_engine.evaluate(
+            call_id=request.call_id,
+            tool_name=request.tool_name,
+            arguments=request.arguments,
+        )
+
+        if decision.action == "allow":
+            result = await model_client.forward_allowed_tool_call(request, model_id)
+        elif decision.action == "require_approval":
+            msg = decision.reason if decision.reason is not None else "Approval required by policy."
+            result = ToolCallResultModel(
+                call_id=request.call_id,
+                status="pending_approval",
+                content=[ContentBlock(type="text", text=msg)],
+                error_code="approval_required",
+                duration_ms=0.0,
+            )
+        else:
+            msg = decision.reason if decision.reason is not None else "Denied by policy."
+            result = ToolCallResultModel(
+                call_id=request.call_id,
+                status="denied",
+                content=[ContentBlock(type="text", text=msg)],
+                error_code="policy_denied",
+                duration_ms=0.0,
+            )
+
+        arguments_json = json.dumps(request.arguments, separators=(",", ":"))
+        audit_row = AuditRecord(
+            call_id=request.call_id,
+            trace_id=request.trace_id,
+            session_id=request.session_id,
+            turn_index=request.turn_index,
+            model_id=model_id,
+            tool_name=request.tool_name,
+            arguments_json=arguments_json,
+            decision_action=decision.action,
+            matched_rule_id=decision.matched_rule_id,
+            decision_reason=decision.reason,
+            execution_status=result.status,
+            evaluation_ms=decision.evaluation_ms,
+            duration_ms=result.duration_ms,
+            created_at_utc=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        )
+        await asyncio.to_thread(audit_repo.record, audit_row)
+
+        decision_model = PolicyDecisionModel(
+            call_id=decision.call_id,
+            action=decision.action,
+            matched_rule_id=decision.matched_rule_id,
+            reason=decision.reason,
+            evaluated_at_utc=decision.evaluated_at_utc,
+            evaluation_ms=decision.evaluation_ms,
+        )
+        return ToolCallResponse(
+            call_id=request.call_id,
+            policy_sha256=policy_engine.policy_sha256,
+            decision=decision_model,
+            result=result,
+        )
+
+    return gateway
+
+
+app = create_app()
