@@ -13,6 +13,20 @@ class HealthResponse(BaseModel):
     policy_sha256: str
 
 
+class ModelObject(BaseModel):
+    """One entry of the OpenAI-compatible model listing."""
+
+    id: str
+    object: Literal["model"] = "model"
+
+
+class ModelListResponse(BaseModel):
+    """``GET /v1/models`` envelope from contracts/openai-endpoint.openapi.yaml."""
+
+    object: Literal["list"] = "list"
+    data: list[ModelObject]
+
+
 class ToolCallRequest(BaseModel):
     call_id: str = Field(min_length=1)
     trace_id: str = Field(min_length=1)
