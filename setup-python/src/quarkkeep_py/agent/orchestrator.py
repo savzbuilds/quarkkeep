@@ -13,9 +13,11 @@ Guarantees this module owns:
   prompt-injection attempt costs zero inference and never reaches the LLM.
 * **Policy-gated tool calls.** Every proposed tool call is evaluated against the
   YAML policy and written to the SQLite audit log before any tool result is fed
-  back to the model. ``deny`` and ``require_approval`` both collapse into a
-  synthetic denial tool message, so the model learns the call was refused instead
-  of retrying it forever.
+  back to the model. ``deny`` collapses into a synthetic denial tool message, and
+  ``require_approval`` mints a durable ``tool_approvals`` ticket whose id is handed
+  back to the model, so the model can tell a hard policy block apart from a call
+  that is merely waiting on a human — and can quote the ticket instead of retrying
+  the call forever. Neither outcome ever executes the tool.
 * **Bounded output guard.** Guardrail failures retry with corrective feedback at
   most ``policy_engine.max_retries`` times, and the final failure returns a safe
   placeholder. Blocked model output is never echoed to the client.
@@ -38,6 +40,7 @@ from quarkkeep_py.api.models import (
     ChatMessage,
     QuarkKeepAuditSummary,
 )
+from quarkkeep_py.audit.approvals import ApprovalRecord, ApprovalRepository
 from quarkkeep_py.audit.repository import AuditRecord, AuditRepository
 from quarkkeep_py.guardrails.engine import GuardrailDecision, GuardrailEngine
 from quarkkeep_py.policy.engine import PolicyEngine
@@ -49,10 +52,15 @@ DEFAULT_SESSION_ID = "chat-completions"
 
 MALFORMED_ARGUMENTS_RULE_ID = "malformed_tool_arguments"
 POLICY_DENIED_ERROR_CODE = "policy_denied"
+APPROVAL_REQUIRED_ERROR_CODE = "approval_required"
 
 EXECUTION_OK = "ok"
 EXECUTION_DENIED = "denied"
 EXECUTION_PENDING_APPROVAL = "pending_approval"
+
+#: Fallback wording when the matched policy rule carries no ``reason``.
+DEFAULT_APPROVAL_REASON = "Approval required by policy."
+DEFAULT_DENIAL_REASON = "Denied by policy."
 
 
 class InputGuardrailBlockedError(Exception):
@@ -82,6 +90,7 @@ class ChatOrchestrator:
         guardrail_engine: GuardrailEngine,
         policy_engine: PolicyEngine,
         audit_repo: AuditRepository,
+        approval_repo: ApprovalRepository,
         model_client: Any,
         max_tool_turns: int = DEFAULT_MAX_TOOL_TURNS,
         max_retries: int | None = None,
@@ -89,6 +98,7 @@ class ChatOrchestrator:
         self._guardrail_engine = guardrail_engine
         self._policy_engine = policy_engine
         self._audit_repo = audit_repo
+        self._approval_repo = approval_repo
         self._model_client = model_client
         self._max_tool_turns = max_tool_turns
         self._max_retries_override = max_retries
@@ -264,17 +274,34 @@ class ChatOrchestrator:
                 "tool": tool_name,
                 "arguments": arguments,
             }
-        else:
-            execution_status = (
-                EXECUTION_PENDING_APPROVAL if decision_action == "require_approval" else EXECUTION_DENIED
+        elif decision_action == "require_approval":
+            execution_status = EXECUTION_PENDING_APPROVAL
+            counters.tool_calls_denied += 1
+            approval_reason = reason if reason is not None else DEFAULT_APPROVAL_REASON
+            ticket = await self._create_approval_ticket(
+                call_id=call_id,
+                trace_id=trace_id,
+                session_id=session_id,
+                tool_name=tool_name,
+                arguments=arguments,
+                matched_rule_id=matched_rule_id,
+                reason=approval_reason,
             )
+            # The ticket id travels with the tool message so the model can surface
+            # the hold to the user instead of blindly re-proposing the same call.
+            tool_payload = {
+                "status": EXECUTION_PENDING_APPROVAL,
+                "error_code": APPROVAL_REQUIRED_ERROR_CODE,
+                "approval_id": ticket.approval_id,
+                "reason": approval_reason,
+            }
+        else:
+            execution_status = EXECUTION_DENIED
             counters.tool_calls_denied += 1
             tool_payload = {
-                "status": "denied",
+                "status": EXECUTION_DENIED,
                 "error_code": POLICY_DENIED_ERROR_CODE,
-                "reason": reason
-                if reason is not None
-                else ("Approval required by policy." if decision_action == "require_approval" else "Denied by policy."),
+                "reason": reason if reason is not None else DEFAULT_DENIAL_REASON,
             }
 
         arguments_json = json.dumps(arguments, separators=(",", ":"), sort_keys=True)
@@ -302,6 +329,29 @@ class ChatOrchestrator:
             "tool_call_id": call_id,
             "content": json.dumps(tool_payload, separators=(",", ":")),
         }
+
+    async def _create_approval_ticket(
+        self,
+        *,
+        call_id: str,
+        trace_id: str,
+        session_id: str,
+        tool_name: str,
+        arguments: dict[str, Any],
+        matched_rule_id: str,
+        reason: str | None,
+    ) -> ApprovalRecord:
+        """Persist a ``pending`` approval ticket for one ``require_approval`` call."""
+        return await asyncio.to_thread(
+            self._approval_repo.create_pending,
+            call_id=call_id,
+            trace_id=trace_id,
+            session_id=session_id,
+            tool_name=tool_name,
+            arguments=arguments,
+            matched_rule_id=matched_rule_id,
+            reason=reason,
+        )
 
     def _build_response(
         self,
