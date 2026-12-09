@@ -58,12 +58,71 @@ public class OpenAiModelClient {
         return requestedModelId;
     }
 
+    /**
+     * POST one OpenAI chat-completion payload upstream and return the decoded body.
+     *
+     * <p>Unlike {@link #forwardAllowedToolCall(ToolCallRequest, String)}, which folds failures
+     * into a tool result envelope, this raises {@link UpstreamException} because the guarded
+     * chat loop has no useful answer to return without the model.
+     *
+     * @param payload already-shaped {@code chat.completions} request body, serialized as-is
+     */
+    public JsonNode createChatCompletion(Map<String, Object> payload) {
+        URI targetUri = URI.create(normalizedBaseUrl() + "/chat/completions");
+
+        String jsonBody;
+        try {
+            jsonBody = objectMapper.writeValueAsString(payload);
+        } catch (RuntimeException e) {
+            // Python's httpx serializes inside the transport call; the generic upstream code is
+            // the closest match for a payload this client cannot even encode.
+            throw new UpstreamException(
+                    0, "upstream_error", "Unable to serialize the upstream request: " + e.getMessage());
+        }
+
+        HttpRequest httpRequest = HttpRequest.newBuilder(targetUri)
+                .timeout(Duration.ofSeconds(5))
+                .header("Content-Type", "application/json")
+                .header("Authorization", "Bearer " + apiKey)
+                .POST(HttpRequest.BodyPublishers.ofString(jsonBody))
+                .build();
+
+        HttpResponse<String> response;
+        try {
+            response = httpClient.send(httpRequest, HttpResponse.BodyHandlers.ofString());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new UpstreamException(0, "upstream_interrupted", "Upstream request interrupted.");
+        } catch (IOException e) {
+            throw new UpstreamException(
+                    0, "upstream_unreachable", "Upstream unreachable: " + e.getMessage());
+        }
+
+        int statusCode = response.statusCode();
+        if (statusCode < 200 || statusCode >= 300) {
+            throw new UpstreamException(
+                    statusCode,
+                    "upstream_http_" + statusCode,
+                    "Upstream returned HTTP " + statusCode);
+        }
+
+        JsonNode root;
+        try {
+            root = objectMapper.readTree(response.body());
+        } catch (RuntimeException e) {
+            throw new UpstreamException(
+                    statusCode, "upstream_bad_json", "Upstream returned a body that is not valid JSON.");
+        }
+        if (root == null || !root.isObject()) {
+            throw new UpstreamException(
+                    statusCode, "upstream_bad_json", "Upstream returned a JSON body that is not an object.");
+        }
+        return root;
+    }
+
     public ToolCallResultDto forwardAllowedToolCall(ToolCallRequest request, String modelId) {
         long startNanos = System.nanoTime();
-        String normalizedBase = baseUrl.endsWith("/")
-                ? baseUrl.substring(0, baseUrl.length() - 1)
-                : baseUrl;
-        URI targetUri = URI.create(normalizedBase + "/chat/completions");
+        URI targetUri = URI.create(normalizedBaseUrl() + "/chat/completions");
 
         try {
             Map<String, Object> toolPayload = new LinkedHashMap<>();
@@ -126,6 +185,11 @@ public class OpenAiModelClient {
                     "upstream_unreachable",
                     elapsedMs(startNanos));
         }
+    }
+
+    /** Base URL without the trailing slash, so {@code /chat/completions} is appended once. */
+    private String normalizedBaseUrl() {
+        return baseUrl.endsWith("/") ? baseUrl.substring(0, baseUrl.length() - 1) : baseUrl;
     }
 
     private String extractAssistantContent(String rawBody) {
