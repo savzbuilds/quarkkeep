@@ -5,12 +5,41 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from typing import Any
 
 import httpx
 
 from quarkkeep_py.api.models import ContentBlock, ToolCallRequest, ToolCallResultModel
 
 UPSTREAM_TIMEOUT = httpx.Timeout(5.0, connect=2.0)
+
+# Sized for the concurrent_fanout benchmark, which fires up to 64 parallel
+# /v1/chat/completions sessions. Keeping the ceiling above the fan-out width
+# means the pool never queues a request, so measured latency reflects gateway
+# work rather than self-inflicted connection contention.
+UPSTREAM_MAX_CONNECTIONS = 100
+UPSTREAM_MAX_KEEPALIVE_CONNECTIONS = 64
+
+
+class UpstreamError(RuntimeError):
+    """Raised when the OpenAI-compatible upstream fails or is unreachable.
+
+    The chat-completion loop must never silently degrade into an empty answer,
+    so transport and non-2xx failures surface here and the REST layer maps them
+    onto HTTP 502.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        error_code: str = "upstream_error",
+    ) -> None:
+        super().__init__(message)
+        self.message = message
+        self.status_code = status_code
+        self.error_code = error_code
 
 
 class OpenAiModelClient:
@@ -58,7 +87,13 @@ class OpenAiModelClient:
             self._client = None
             self._client_loop = None
         if self._client is None:
-            self._client = httpx.AsyncClient(timeout=self._timeout)
+            self._client = httpx.AsyncClient(
+                timeout=self._timeout,
+                limits=httpx.Limits(
+                    max_connections=UPSTREAM_MAX_CONNECTIONS,
+                    max_keepalive_connections=UPSTREAM_MAX_KEEPALIVE_CONNECTIONS,
+                ),
+            )
             self._client_loop = loop
         return self._client
 
@@ -74,6 +109,50 @@ class OpenAiModelClient:
         if requested_model_id is None or not requested_model_id.strip():
             return self.default_model_name
         return requested_model_id
+
+    async def create_chat_completion(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """POST one OpenAI chat-completion payload upstream and return the decoded body.
+
+        Unlike :meth:`forward_allowed_tool_call`, which folds failures into a
+        tool result envelope, this raises :class:`UpstreamError` because the
+        guarded chat loop has no useful answer to return without the model.
+        """
+        target_url = f"{self.base_url}/chat/completions"
+        try:
+            resp = await self._acquire_client().post(
+                target_url,
+                json=payload,
+                headers={"Authorization": f"Bearer {self.api_key}"},
+            )
+        except httpx.HTTPError as exc:
+            raise UpstreamError(
+                f"Upstream unreachable: {exc}",
+                error_code="upstream_unreachable",
+            ) from exc
+
+        if not 200 <= resp.status_code < 300:
+            raise UpstreamError(
+                f"Upstream returned HTTP {resp.status_code}",
+                status_code=resp.status_code,
+                error_code=f"upstream_http_{resp.status_code}",
+            )
+
+        try:
+            parsed = resp.json()
+        except ValueError as exc:
+            raise UpstreamError(
+                "Upstream returned a body that is not valid JSON.",
+                status_code=resp.status_code,
+                error_code="upstream_bad_json",
+            ) from exc
+
+        if not isinstance(parsed, dict):
+            raise UpstreamError(
+                "Upstream returned a JSON body that is not an object.",
+                status_code=resp.status_code,
+                error_code="upstream_bad_json",
+            )
+        return parsed
 
     async def forward_allowed_tool_call(
         self,
