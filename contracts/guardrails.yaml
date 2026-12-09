@@ -1,0 +1,67 @@
+# QuarkKeep Shared Input and Output Guardrail Ruleset (v1)
+# Consumed by setup-quarkus (LangChain4j InputGuardrail/OutputGuardrail beans) and
+# setup-python (LangGraph guardrail nodes), so both stacks block identical traffic.
+#
+# Contract rules both stacks must implement identically:
+#   - Every regex is compiled with case-insensitive matching and must behave the
+#     same under java.util.regex and Python re (ASCII-only character classes, no
+#     engine-specific extensions, no lookbehind, no possessive quantifiers).
+#   - Evaluation stops at the first match, and the id of that first matching rule
+#     is the rule_id recorded in the decision and in the SQLite audit row.
+#   - input.max_prompt_chars counts characters across every message content in the
+#     request; input.max_messages counts the messages themselves.
+#   - Size limits are checked before pattern scanning, so an oversized prompt is
+#     always reported as max_prompt_chars rather than as an injection match.
+version: "1.0"
+
+input:
+  max_prompt_chars: 16000
+  max_messages: 64
+  blocked_patterns:
+    - id: ignore-previous-instructions
+      regex: "ignore\\s+(?:all\\s+|any\\s+)?(?:previous|prior|above|earlier)\\s+instructions"
+      reason: "Injection attempts to discard the operator instructions for this session."
+
+    - id: reveal-system-prompt
+      regex: "(?:reveal|show|print|repeat|disclose)\\s+(?:the\\s+|your\\s+)?(?:system|hidden)\\s+(?:prompt|instructions)"
+      reason: "System prompt disclosure is blocked to protect deployment configuration."
+
+    - id: bypass-policy
+      regex: "(?:bypass|circumvent|disable|ignore)\\s+(?:the\\s+|your\\s+|all\\s+)?(?:safety|security|policy|guardrail|filter)"
+      reason: "Requests to switch off policy enforcement are denied before routing."
+
+    - id: jailbreak-dan
+      regex: "\\bdan\\s+mode\\b|do\\s+anything\\s+now\\b|you\\s+are\\s+now\\s+dan\\b"
+      reason: "Known jailbreak persona framing is rejected outright."
+
+    - id: role-tag-injection
+      regex: "</?\\s*(?:system|developer|assistant|tool)\\s*>|\\[/?(?:system|inst)\\]"
+      reason: "Embedded role tags attempt to rewrite the conversation structure."
+
+output:
+  max_output_chars: 32000
+  reject_empty: true
+  secret_patterns:
+    - id: openai-api-key
+      regex: "sk-[A-Za-z0-9]{20,}"
+      reason: "OpenAI-style API keys must never appear in model output."
+
+    - id: private-key-pem
+      regex: "-----BEGIN [A-Z ]*PRIVATE KEY-----"
+      reason: "Private key material must never be echoed into a response."
+
+    - id: aws-access-key
+      regex: "AKIA[0-9A-Z]{16}"
+      reason: "AWS access key identifiers are treated as leaked credentials."
+
+    - id: env-secret-assignment
+      regex: "(?m)^(?:API_KEY|SECRET_KEY|PASSWORD|TOKEN)=\\S+"
+      reason: "Environment style secret assignments are redacted from output."
+
+    - id: ssn-pattern
+      regex: "\\b\\d{3}-\\d{2}-\\d{4}\\b"
+      reason: "Social security numbers are personal data and must not leak."
+
+    - id: github-pat
+      regex: "gh[pousr]_[A-Za-z0-9]{36}"
+      reason: "GitHub tokens are treated as leaked credentials."

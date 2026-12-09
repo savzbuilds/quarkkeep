@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 
@@ -9,19 +10,65 @@ import httpx
 
 from quarkkeep_py.api.models import ContentBlock, ToolCallRequest, ToolCallResultModel
 
+UPSTREAM_TIMEOUT = httpx.Timeout(5.0, connect=2.0)
+
 
 class OpenAiModelClient:
-    """Forwards allowed tool calls to the configured OpenAI-compatible base URL."""
+    """Forwards allowed tool calls to the configured OpenAI-compatible base URL.
+
+    A single :class:`httpx.AsyncClient` is built on first use and then reused for
+    every subsequent request, so upstream TCP connections stay warm inside one
+    shared pool. This mirrors the singleton ``java.net.http.HttpClient`` held by
+    ``dev.quarkkeep.router.OpenAiModelClient`` in setup-quarkus and keeps the
+    concurrent fan-out benchmark fair across both stacks instead of charging
+    Python a fresh TCP handshake per call.
+    """
 
     def __init__(
         self,
         base_url: str,
         api_key: str = "local-llama-cpp",
         default_model_name: str = "local-default",
+        timeout: httpx.Timeout | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.default_model_name = default_model_name
+        self._timeout = UPSTREAM_TIMEOUT if timeout is None else timeout
+        self._client: httpx.AsyncClient | None = None
+        self._client_loop: asyncio.AbstractEventLoop | None = None
+
+    def get_default_model_name(self) -> str:
+        """Model id advertised by ``GET /v1/models`` when no model is requested."""
+        return self.default_model_name
+
+    @property
+    def pooled_client(self) -> httpx.AsyncClient | None:
+        """The shared pooled client, or ``None`` before first use and after :meth:`close`."""
+        return self._client
+
+    def _acquire_client(self) -> httpx.AsyncClient:
+        loop = asyncio.get_running_loop()
+        if self._client is not None and self._client_loop is not loop:
+            # Only reachable when the app is driven from a second event loop, which
+            # is what a per-request starlette TestClient portal does. Those sockets
+            # belong to a loop that already finished, so drop the pool and rebuild
+            # rather than reusing dead connections. A real server run (Uvicorn) has
+            # one loop for its whole lifetime and therefore keeps a single pool.
+            self._client = None
+            self._client_loop = None
+        if self._client is None:
+            self._client = httpx.AsyncClient(timeout=self._timeout)
+            self._client_loop = loop
+        return self._client
+
+    async def close(self) -> None:
+        """Close the pooled transport. Safe to call more than once."""
+        client = self._client
+        self._client = None
+        self._client_loop = None
+        if client is not None:
+            await client.aclose()
 
     def resolve_model_id(self, requested_model_id: str | None) -> str:
         if requested_model_id is None or not requested_model_id.strip():
@@ -53,12 +100,11 @@ class OpenAiModelClient:
         }
 
         try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(5.0, connect=2.0)) as client:
-                resp = await client.post(
-                    target_url,
-                    json=body,
-                    headers={"Authorization": f"Bearer {self.api_key}"},
-                )
+            resp = await self._acquire_client().post(
+                target_url,
+                json=body,
+                headers={"Authorization": f"Bearer {self.api_key}"},
+            )
             duration_ms = round((time.perf_counter() - start) * 1000.0, 3)
 
             if 200 <= resp.status_code < 300:

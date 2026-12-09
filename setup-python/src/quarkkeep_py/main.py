@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 import json
 import os
@@ -13,6 +15,8 @@ from fastapi import FastAPI
 from quarkkeep_py.api.models import (
     ContentBlock,
     HealthResponse,
+    ModelListResponse,
+    ModelObject,
     PolicyDecisionModel,
     ToolCallRequest,
     ToolCallResponse,
@@ -54,9 +58,18 @@ def create_app(
         default_model_name=default_model,
     )
 
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        """Own the pooled upstream client for the lifetime of the server."""
+        try:
+            yield
+        finally:
+            await model_client.close()
+
     gateway = FastAPI(
         title="QuarkKeep Python Gateway",
         version="0.1.0",
+        lifespan=lifespan,
     )
     gateway.state.policy_engine = policy_engine
     gateway.state.audit_repo = audit_repo
@@ -69,6 +82,10 @@ def create_app(
             stack="python-cpython",
             policy_sha256=policy_engine.policy_sha256,
         )
+
+    @gateway.get("/v1/models", response_model=ModelListResponse)
+    async def list_models() -> ModelListResponse:
+        return ModelListResponse(data=[ModelObject(id=model_client.get_default_model_name())])
 
     @gateway.post("/v1/tool-calls", response_model=ToolCallResponse)
     async def handle_tool_call(request: ToolCallRequest) -> ToolCallResponse:
