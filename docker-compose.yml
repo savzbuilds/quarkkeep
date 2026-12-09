@@ -1,0 +1,101 @@
+# QuarkKeep side-by-side comparison stack.
+#
+# Two independent, production-baseline gateway containers with an identical
+# environment-variable interface, identical volume mounts, and identical
+# resource ceilings, so neither stack gets an unfair advantage.
+#
+#   docker compose build
+#   docker compose up -d
+#   docker compose ps
+#
+# Both gateways reach a model backend on the host (llama.cpp, or
+# bench/mock_llm.py) through host.docker.internal.
+
+name: quarkkeep
+
+# Shared settings for both gateways. Each service re-declares `volumes` so its
+# /data mount stays a dedicated volume.
+x-quarkkeep-gateway: &quarkkeep-gateway
+  restart: unless-stopped
+  init: true
+  # Resolve host.docker.internal to the Docker host gateway so the containers
+  # can reach llama.cpp or bench/mock_llm.py running on the host.
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
+  environment:
+    QUARKKEEP_POLICY_PATH: /app/contracts/default-policy.yaml
+    QUARKKEEP_GUARDRAILS_PATH: /app/contracts/guardrails.yaml
+    QUARKKEEP_AUDIT_DB: /data/audit.db
+    QUARKKEEP_MODEL_BASE_URL: ${QUARKKEEP_MODEL_BASE_URL:-http://host.docker.internal:8080/v1}
+    QUARKKEEP_MODEL_NAME: ${QUARKKEEP_MODEL_NAME:-local-default}
+    QUARKKEEP_MODEL_API_KEY: ${QUARKKEEP_MODEL_API_KEY:-local-llama-cpp}
+    # No collector in a local benchmark run; keeps both stacks log-quiet.
+    QUARKKEEP_OTEL_ENABLED: "false"
+  # Identical ceilings for a fair comparison.
+  cpus: "2.0"
+  mem_limit: 512m
+
+services:
+  quarkkeep-quarkus:
+    <<: *quarkkeep-gateway
+    build:
+      context: ./setup-quarkus
+      dockerfile: Dockerfile
+    image: quarkkeep/quarkus-gateway:local
+    ports:
+      - "${QUARKKEEP_QUARKUS_PORT:-8081}:8080"
+    volumes:
+      - ./contracts:/app/contracts:ro
+      - quarkkeep-quarkus-data:/data
+    # Temurin JRE images ship no curl, and /bin/sh is dash (no /dev/tcp), so the
+    # probe invokes bash explicitly: a zero-dependency HTTP status check.
+    healthcheck:
+      test:
+        - CMD
+        - bash
+        - -c
+        - "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /health HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q ' 200 ' <&3"
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 15s
+
+  quarkkeep-python:
+    <<: *quarkkeep-gateway
+    build:
+      context: ./setup-python
+      dockerfile: Dockerfile
+    image: quarkkeep/python-gateway:local
+    ports:
+      - "${QUARKKEEP_PYTHON_PORT:-8082}:8080"
+    volumes:
+      - ./contracts:/app/contracts:ro
+      - quarkkeep-python-data:/data
+    # python:3.15-slim ships no curl; the venv interpreter is the probe.
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import sys,urllib.request; r=urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3); sys.exit(0 if r.status == 200 else 1)",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
+
+  # Optional deterministic mock LLM on the same Docker network so containerized
+  # benchmarks run cleanly without host-firewall rules blocking bridge traffic:
+  #   QUARKKEEP_MODEL_BASE_URL=http://mock-llm:18080/v1 docker compose --profile bench up -d
+  mock-llm:
+    profiles: ["bench"]
+    image: python:3.15-slim
+    init: true
+    volumes:
+      - ./bench/mock_llm.py:/app/mock_llm.py:ro
+    command: ["python", "/app/mock_llm.py", "--host", "0.0.0.0", "--port", "18080"]
+
+volumes:
+  quarkkeep-quarkus-data:
+  quarkkeep-python-data:

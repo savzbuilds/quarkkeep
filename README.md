@@ -14,12 +14,133 @@ See the full design, version pins, sequence flow, and fairness matrix in [docs/A
 - `bench/`: Stack-neutral HTTP benchmark runner measuring multi-turn tool-calling pass rate, idle RSS, cold start, and concurrent fan-out.
 - `docs/`: Software architecture specification ([docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)) and architecture diagram ([docs/img/2026-12-09-quarkkeep-architecture.png](docs/img/2026-12-09-quarkkeep-architecture.png)).
 - `tools/`: Reproducible diagram generator ([tools/make_architecture_diagram.py](tools/make_architecture_diagram.py)).
+- `docker-compose.yml`: Both gateway containers side by side, with an identical environment-variable interface, identical volume mounts, and identical resource ceilings. Each stack also carries its own `Dockerfile` and `.dockerignore`.
 
 ## Architecture Summary
 
 Both gateways implement the exact same OpenAI-compatible HTTP surface (`/health`, `/v1/models`, `/v1/chat/completions`), the same Streamable HTTP MCP surface (`/mcp`), the same YAML policy engine, and the same SQLite WAL audit schema, backed by a single local `llama.cpp` server.
 
 Benchmark runs evaluate three targets on each ecosystem's production-recommended baseline: `quarkus-native` (Mandrel 25), `quarkus-jvm` (Temurin 25 LTS), and `python-cpython` (CPython 3.15 via `uv`). Local developer machines may run newer or adjacent toolchains during editing, while benchmark runs stay pinned to these baselines.
+
+## Running in Containers
+
+Both gateways ship as separate, production-baseline images that share one
+environment-variable interface, one volume layout, and one resource ceiling, so
+the two stacks are always compared under identical conditions.
+
+| | `quarkkeep-quarkus` | `quarkkeep-python` |
+| --- | --- | --- |
+| Build stage | `maven:3.9-eclipse-temurin-25` | `ghcr.io/astral-sh/uv` + `python:3.15-slim` |
+| Runtime image | `eclipse-temurin:25-jre-noble` | `python:3.15-slim` (Debian 13) |
+| Artifact | Quarkus fast-jar (`quarkus-run.jar`) | `uv`-managed venv served by `uvicorn` |
+| Host port | `8081` | `8082` |
+| Contracts | `/app/contracts` (read-only bind) | `/app/contracts` (read-only bind) |
+| Audit database | `/data` (`quarkkeep-quarkus-data`) | `/data` (`quarkkeep-python-data`) |
+| Runtime user | `quarkkeep` (uid/gid `10001`) | `quarkkeep` (uid/gid `10001`) |
+| CPU / memory ceiling | `2.0` CPUs / `512m` | `2.0` CPUs / `512m` |
+
+Neither image bakes in the policy contracts; both read them from the
+read-only `/app/contracts` mount, so a policy edit is picked up on restart
+without a rebuild.
+
+### Shared environment variables
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `QUARKKEEP_POLICY_PATH` | `/app/contracts/default-policy.yaml` | Shared policy ruleset |
+| `QUARKKEEP_GUARDRAILS_PATH` | `/app/contracts/guardrails.yaml` | Shared input/output guardrails |
+| `QUARKKEEP_AUDIT_DB` | `/data/audit.db` | SQLite WAL audit log |
+| `QUARKKEEP_MODEL_BASE_URL` | `http://host.docker.internal:8080/v1` | OpenAI-compatible upstream |
+| `QUARKKEEP_MODEL_NAME` | `local-default` | Upstream model id |
+| `QUARKKEEP_MODEL_API_KEY` | `local-llama-cpp` | Upstream API key |
+| `QUARKKEEP_OTEL_ENABLED` | `false` | Telemetry exporter (off: no local collector) |
+
+The Quarkus image additionally sets `QUARKUS_HTTP_HOST=0.0.0.0` and
+`QUARKUS_HTTP_PORT=8080`. Both containers map `host.docker.internal` to the
+Docker host gateway, so a `llama.cpp` server or `bench/mock_llm.py` running on
+the host is reachable at the default base URL.
+
+`QUARKKEEP_OTEL_ENABLED` is baked in at build time for Quarkus, because
+`quarkus.otel.enabled` is resolved during augmentation rather than at runtime.
+The Python baseline wires no exporter at all, so both stacks run with telemetry
+off and comparable overhead.
+
+### Build
+
+```console
+docker compose build
+```
+
+### Run
+
+```console
+docker compose up -d
+docker compose ps                                # both services reach "healthy"
+curl -s http://127.0.0.1:8081/health             # quarkkeep-quarkus
+curl -s http://127.0.0.1:8082/health             # quarkkeep-python
+```
+
+Point the whole stack at a different upstream model backend:
+
+```console
+QUARKKEEP_MODEL_BASE_URL=http://host.docker.internal:18080/v1 docker compose up -d
+```
+
+### Policy parity against both containers
+
+```console
+cd bench
+uv run runner.py --mode policy \
+  --quarkus-url http://127.0.0.1:8081 \
+  --python-url http://127.0.0.1:8082 \
+  --output results/policy-parity-containers.json
+```
+
+The runner replays the shared vectors against both containers, compares every
+decision and the `policy_sha256` advertised on `/health`, and exits nonzero on
+any mismatch.
+
+### Milestone 2 benchmarks against each container
+
+Start both gateways together with the containerized deterministic mock LLM on the same Docker network (avoids host-firewall issues on Linux):
+
+```console
+QUARKKEEP_MODEL_BASE_URL=http://mock-llm:18080/v1 \
+  docker compose --profile bench up -d
+```
+
+(If ports `8081`/`8082` are already in use on your host, override them via `QUARKKEEP_QUARKUS_PORT` / `QUARKKEEP_PYTHON_PORT`. To benchmark against a live `llama.cpp` server on the host instead, run `docker compose up -d` with `QUARKKEEP_MODEL_BASE_URL=http://host.docker.internal:8080/v1`.)
+
+Then benchmark each container independently, under the same ceilings:
+
+```console
+cd bench
+uv run runner.py --mode benchmark --stack quarkus-jvm \
+  --target-url http://127.0.0.1:8081 \
+  --model-backend mock-llm --model-name local-default \
+  --output results/m2-quarkus-jvm-container.json
+
+uv run runner.py --mode benchmark --stack python-cpython \
+  --target-url http://127.0.0.1:8082 \
+  --model-backend mock-llm --model-name local-default \
+  --output results/m2-python-cpython-container.json
+```
+
+`--spawn-cmd` launches a local process, so cold start and idle RSS are only
+captured for host-run gateways. For containers, time the boot and read memory
+from the cgroup instead:
+
+```console
+docker stats --no-stream \
+  quarkkeep-quarkkeep-quarkus-1 quarkkeep-quarkkeep-python-1
+```
+
+### Teardown
+
+```console
+docker compose down                              # keep the audit volumes
+docker compose down -v                           # also drop the SQLite audit databases
+```
 
 ## Milestone 1 Status
 
