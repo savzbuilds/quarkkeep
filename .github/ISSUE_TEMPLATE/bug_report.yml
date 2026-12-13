@@ -1,0 +1,33 @@
+name: Bug report
+description: Something behaves differently than the contracts or docs say.
+labels: [bug]
+body:
+  - type: input
+    id: component
+    attributes:
+      label: Component
+      description: Which stack or area.
+      placeholder: setup-python, setup-quarkus, bench, contracts, docs
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: Observed behavior, including error output if any.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+      description: Reference the contract or doc that says otherwise.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction steps
+      placeholder: Commands, container ceilings, commit hash.
+    validations:
+      required: true

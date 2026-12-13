@@ -1,0 +1,22 @@
+name: Feature request
+description: A new capability that must keep cross-stack parity.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What is missing and why it matters for a policy-gated gateway.
+    validations:
+      required: true
+  - type: textarea
+    id: contract
+    attributes:
+      label: Contract change
+      description: Which file in contracts/ would change, if any. Both stacks must implement it.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
