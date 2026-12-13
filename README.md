@@ -25,6 +25,10 @@ One command produced every number below: `cd bench && uv run python run_all.py`.
 | `p99` latency at `C=128` | 468.0 ms | 162.4 ms | **149.2 ms** |
 | Load errors | 0 | 0 | 0 |
 
+## License
+
+Apache-2.0. See [LICENSE](LICENSE).
+
 ## Repository Layout
 
 - `contracts/`: Shared schemas first (YAML policy rules, default policy, guardrails, MCP tool-call envelope, OpenAPI 3.1 contract, and metric report schema).
